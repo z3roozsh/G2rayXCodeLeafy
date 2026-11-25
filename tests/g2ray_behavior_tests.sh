@@ -198,21 +198,33 @@ test_existing_config_upgrade_disables_unrequested_origin_tfo() {
     (
         reset_runtime_paths
         write_test_vless_config
-        jq '.outbounds = [{"protocol":"freedom","tag":"direct","streamSettings":{"sockopt":{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}}},
-                          {"protocol":"freedom","tag":"custom","streamSettings":{"sockopt":{"tcpFastOpen":true}}}]' \
+        jq '.outbounds = [{"protocol":"freedom","tag":"direct","settings":{"domainStrategy":"UseIPv4","userLevel":1},"streamSettings":{"sockopt":{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}}},
+                          {"protocol":"freedom","tag":"custom","settings":{"domainStrategy":"UseIPv6"},"streamSettings":{"sockopt":{"tcpFastOpen":true}}}]' \
             "$CONFIG_FILE" > "$TMP_ROOT/tfo-fixture.json"
         mv "$TMP_ROOT/tfo-fixture.json" "$CONFIG_FILE"
         upgrade_config_dns
         jq -e '.outbounds[0].streamSettings.sockopt.tcpFastOpen == false and
+               .outbounds[0].streamSettings.sockopt.domainStrategy == "UseIPv4" and
+               .outbounds[0].settings == {"userLevel":1} and
                .outbounds[0].streamSettings.sockopt.tcpKeepAliveIdle == 30 and
                .outbounds[0].streamSettings.sockopt.tcpKeepAliveInterval == 15 and
+               .outbounds[1].settings.domainStrategy == "UseIPv6" and
                .outbounds[1].streamSettings.sockopt.tcpFastOpen == true and
                .inbounds[0].settings.clients[0].id == "11111111-2222-4333-8444-555555555555"' \
             "$CONFIG_FILE" >/dev/null || fail 'TFO migration changed identity/socket settings or retained unsafe default'
         G2RAY_TCP_FAST_OPEN=1 upgrade_config_dns
         jq -e '.outbounds[0].streamSettings.sockopt.tcpFastOpen == true' "$CONFIG_FILE" >/dev/null \
             || fail 'migration ignored an explicit TFO override'
-        pass 'TFO migration preserves UUID, keepalive, custom outbounds, and explicit overrides'
+        jq '.outbounds[0].settings += {domainStrategy:"UseIPv4", targetStrategy:"UseIPv6"}
+            | del(.outbounds[0].streamSettings.sockopt.domainStrategy)' \
+            "$CONFIG_FILE" > "$TMP_ROOT/tfo-fixture.json"
+        mv "$TMP_ROOT/tfo-fixture.json" "$CONFIG_FILE"
+        upgrade_config_dns || fail 'upgrade rejected a config with a custom strategy'
+        jq -e '.outbounds[0].settings.targetStrategy == "UseIPv6" and
+               .outbounds[0].settings.domainStrategy == "UseIPv4" and
+               (.outbounds[0].streamSettings.sockopt | has("domainStrategy") | not)' "$CONFIG_FILE" >/dev/null \
+            || fail 'upgrade rewrote a custom freedom DNS strategy'
+        pass 'IPv4 DNS and TFO migration preserves UUID, keepalive, custom outbounds, and explicit overrides'
     )
 }
 

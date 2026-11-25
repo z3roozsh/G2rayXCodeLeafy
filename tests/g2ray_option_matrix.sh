@@ -56,7 +56,10 @@ for profile in balanced low_latency streaming unstable_mobile low_overhead max_t
               and (any(.inbounds[]; .tag == "vless-ws") == ($ws == "enabled"))
               and ([.inbounds[] | select(.protocol == "vless") | .sniffing.routeOnly] | all(. == true))
               and (any(.inbounds[]; .tag == "vless-in" and .streamSettings.xhttpSettings.mode == "auto"))
-              and (any(.outbounds[]; .tag == "direct" and .streamSettings.sockopt.tcpFastOpen == false))
+              and (any(.outbounds[]; .tag == "direct" and .protocol == "freedom"
+                and .streamSettings.sockopt.tcpFastOpen == false
+                and .streamSettings.sockopt.domainStrategy == "UseIPv4"
+                and .settings.domainStrategy == null))
             ' "$CONFIG_FILE" >/dev/null
             uuid=$(active_vless_uuid)
             config_hash=$(sha256sum "$CONFIG_FILE")

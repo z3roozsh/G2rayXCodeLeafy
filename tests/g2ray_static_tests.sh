@@ -440,8 +440,10 @@ test_tcp_fast_open_is_gated_and_outbound_only() {
         || fail 'TCP Fast Open auto mode does not check kernel client support before enabling'
     grep_fixed 'tcpFastOpen\": true' "$SCRIPT" \
         || fail 'generated config does not apply tcpFastOpen via outbound sockopt'
-    grep_fixed '"settings": { "domainStrategy": "UseIPv4" }${direct_sockopt}' "$SCRIPT" \
+    grep_fixed '"tag": "direct", "protocol": "freedom"${direct_sockopt}' "$SCRIPT" \
         || fail 'tcpFastOpen sockopt is not attached to the freedom (direct) outbound'
+    grep_fixed 'sockopt_inner="\"domainStrategy\": \"UseIPv4\",' "$SCRIPT" \
+        || fail 'the generated direct outbound does not use the supported IPv4 DNS setting'
     grep_fixed 'G2RAY_TCP_FAST_OPEN' "$README" \
         || fail 'README does not document the TCP Fast Open toggle'
     grep_fixed 'TCP FastOpen:' "$SCRIPT" \

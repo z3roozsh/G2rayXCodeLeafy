@@ -3330,6 +3330,13 @@ upgrade_config_dns() {
       | (.inbounds[]? | select(.tag == "vless-ws" and .streamSettings.wsSettings?) | .streamSettings.wsSettings.heartbeatPeriod) = $ws_heartbeat
       | (.outbounds[]? | select(.protocol == "blackhole") | .settings.response.type) = "none"
       | (.outbounds[]? | select(.tag == "direct" and .protocol == "freedom") | .streamSettings.sockopt.tcpFastOpen) = $origin_tfo
+      # Migrate the old generated default; leave custom DNS strategies alone.
+      | (.outbounds[]? | select(.tag == "direct" and .protocol == "freedom"
+          and .settings.domainStrategy == "UseIPv4"
+          and (.settings.targetStrategy // "") == ""
+          and (.targetStrategy // "") == ""
+          and (.streamSettings.sockopt.domainStrategy // "") == "")) |=
+          (.streamSettings.sockopt.domainStrategy = .settings.domainStrategy | del(.settings.domainStrategy))
       | (.policy.levels["0"].handshake) |=
           (if . == null or . < 4 then 4 else . end)
     ' "$CONFIG_FILE" > "$tmp" 2>/dev/null; then
@@ -4327,7 +4334,7 @@ _generate_config_impl() {
     xhttp_accept_mode="auto"
     # Keep origin connections warm, with Fast Open only when explicitly enabled.
     local direct_sockopt tfo_state="off" sockopt_inner
-    sockopt_inner="\"tcpKeepAliveInterval\": ${TCP_KEEPALIVE_INTERVAL_SEC}, \"tcpKeepAliveIdle\": ${TCP_KEEPALIVE_IDLE_SEC}"
+    sockopt_inner="\"domainStrategy\": \"UseIPv4\", \"tcpKeepAliveInterval\": ${TCP_KEEPALIVE_INTERVAL_SEC}, \"tcpKeepAliveIdle\": ${TCP_KEEPALIVE_IDLE_SEC}"
     if tcp_fast_open_outbound_enabled; then
         sockopt_inner="\"tcpFastOpen\": true, ${sockopt_inner}"
         tfo_state="on"
@@ -4398,7 +4405,7 @@ JSONEOF
     { "listen": "127.0.0.1", "port": 10085, "protocol": "dokodemo-door", "settings": { "address": "127.0.0.1" }, "tag": "api" }
   ],
   "outbounds": [
-    { "tag": "direct", "protocol": "freedom",   "settings": { "domainStrategy": "UseIPv4" }${direct_sockopt} },
+    { "tag": "direct", "protocol": "freedom"${direct_sockopt} },
     { "tag": "block",  "protocol": "blackhole",  "settings": { "response": { "type": "none" } } }
   ],
   "routing": {
