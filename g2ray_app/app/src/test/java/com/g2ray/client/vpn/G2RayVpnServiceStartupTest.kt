@@ -1,0 +1,843 @@
+package com.g2ray.client.vpn
+
+import android.os.Build
+import android.net.Network
+import android.net.DnsResolver
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.G2RayApplication
+import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
+import com.g2ray.client.model.ActiveVpnEngine
+import com.g2ray.client.model.ApiKeyKind
+import com.g2ray.client.model.CodespaceWakeMode
+import com.g2ray.client.model.G2RayProfile
+import com.g2ray.client.model.VpnEngineMode
+import com.g2ray.client.network.WakeRetryCooldown
+import com.g2ray.client.network.CodespaceWakeCoordinator
+import com.g2ray.client.parser.VlessUriParser
+import java.lang.reflect.InvocationTargetException
+import java.net.InetAddress
+import java.util.concurrent.Executor
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.test.resetMain
+import kotlin.coroutines.CoroutineContext
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
+import org.json.JSONObject
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [Build.VERSION_CODES.S], application = G2RayApplication::class, shadows = [
+    G2RayVpnServiceStartupTest.EndpointNetworkShadow::class,
+    G2RayVpnServiceStartupTest.EndpointResolverShadow::class
+])
+class G2RayVpnServiceStartupTest {
+    @Test
+    fun nativeStartupConfirmsThePacketPathWithoutRestartingHealthyCore() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            bridge.rejectedAddresses = emptySet()
+            var probes = 0
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    probes++
+                    return if (probes == 1) RunningRouteResult(false, "initial TLS timeout") else RunningRouteResult(true)
+                }
+            })
+
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+
+            assertTrue(result.success)
+            assertEquals(0L, result.verifiedNetworkGeneration)
+            assertEquals(2, probes)
+            assertEquals(1, bridge.starts)
+            assertTrue(bridge.running)
+        }
+    }
+
+    @Test
+    fun nativeStartupConfirmationStillRejectsABrokenPacketPath() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            bridge.rejectedAddresses = emptySet()
+            var probes = 0
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    probes++
+                    return RunningRouteResult(false, "packet path still unavailable")
+                }
+            })
+
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+
+            assertFalse(result.success)
+            assertEquals(RouteFailureScope.PacketEngine, result.failureScope)
+            assertEquals(2, probes)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    fun nativeStartupConfirmationCannotAcceptAnObsoleteNetworkResult() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            bridge.rejectedAddresses = emptySet()
+            var probes = 0
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    probes++
+                    if (probes == 1) return RunningRouteResult(false, "initial TLS timeout")
+                    val generation = G2RayVpnService::class.java.getDeclaredField("underlyingNetworkGeneration")
+                        .apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
+                    generation.incrementAndGet()
+                    return RunningRouteResult(true)
+                }
+            })
+
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+
+            assertFalse(result.success)
+            assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
+            assertEquals(2, probes)
+        }
+    }
+
+    @Test
+    fun nativeStartupConfirmationCannotAcceptAStoppedTunnel() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            bridge.rejectedAddresses = emptySet()
+            var probes = 0
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    probes++
+                    if (probes == 1) return RunningRouteResult(false, "initial TLS timeout")
+                    setField(service, "vpnInterface", null)
+                    return RunningRouteResult(true)
+                }
+            })
+
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+
+            assertFalse(result.success)
+            assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
+            assertEquals(2, probes)
+        }
+    }
+
+    @Test
+    fun nativeStartupConfirmationPropagatesCancellationWithoutRestarting() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            bridge.rejectedAddresses = emptySet()
+            var probes = 0
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    probes++
+                    if (probes == 1) return RunningRouteResult(false, "initial TLS timeout")
+                    throw CancellationException("Fixture startup cancelled")
+                }
+            })
+
+            val error = runCatching {
+                invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+            }.exceptionOrNull()
+
+            assertTrue(error is CancellationException)
+            assertEquals(2, probes)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+
+    @Test
+    fun fullPathSuccessOnAnObsoleteStartupNetworkCannotVerifyTheTunnel() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            bridge.rejectedAddresses = emptySet()
+            val generation = G2RayVpnService::class.java.getDeclaredField("underlyingNetworkGeneration")
+                .apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    generation.incrementAndGet()
+                    return RunningRouteResult(true)
+                }
+            })
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun,
+                ActiveVpnEngine.XrayNative, 0L)
+            assertFalse("A route tested on the old network must not be accepted", result.success)
+            assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    fun fullPathFailureOnAnObsoleteStartupNetworkDoesNotProbeSocks() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            bridge.rejectedAddresses = emptySet()
+            val generation = G2RayVpnService::class.java.getDeclaredField("underlyingNetworkGeneration")
+                .apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    generation.incrementAndGet()
+                    return RunningRouteResult(false, "Fixture old-network failure")
+                }
+            })
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun,
+                ActiveVpnEngine.XrayNative, 0L)
+            assertFalse(result.success)
+            assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun recoveredRouteCannotPublishVerifiedAfterItsNetworkChangesInTheMainQueue() = runTest {
+        checkQueuedRecovery(changedNetwork = true)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun recoveredRouteOnAnUnchangedNetworkPublishesVerifiedFromTheMainQueue() = runTest {
+        checkQueuedRecovery(changedNetwork = false)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun TestScope.checkQueuedRecovery(changedNetwork: Boolean) {
+        val main = HoldFirstDispatch(StandardTestDispatcher(testScheduler))
+        Dispatchers.setMain(main)
+        try {
+            withRejectedConfigService { service, _, bridge ->
+                bridge.rejectedAddresses = emptySet()
+                setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+                setField(service, "activeProfile", profile())
+                setField(service, "desiredConnected", true)
+                // runInterruptible uses a real IO thread. Keep the recovery
+                // deadline in real time so virtual time cannot race that thread.
+                setField(service, "scope", kotlinx.coroutines.CoroutineScope(
+                    kotlinx.coroutines.SupervisorJob() + Dispatchers.Unconfined
+                ))
+                var probes = 0
+                setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                    override suspend fun probe(): RunningRouteResult {
+                        probes++
+                        return RunningRouteResult(true)
+                    }
+                })
+                G2RayVpnService::class.java.getDeclaredMethod("scheduleRouteRecovery",
+                    String::class.java, Long::class.javaPrimitiveType, RouteFailureScope::class.java)
+                    .apply { isAccessible = true }.invoke(service, "Fixture recovery", 0L, RouteFailureScope.XrayRoute)
+                main.held.await()
+                if (changedNetwork) {
+                    (G2RayVpnService::class.java.getDeclaredField("underlyingNetworkGeneration")
+                        .apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong)
+                        .incrementAndGet()
+                }
+                main.release()
+                runCurrent()
+                assertEquals("Recovery must reach the route before its publication: " +
+                    com.g2ray.client.model.VpnStateRepository.state.value.message, 1, bridge.starts)
+                assertEquals(!changedNetwork, com.g2ray.client.model.VpnStateRepository.state.value.tunnelVerified)
+                assertEquals(!changedNetwork, com.g2ray.client.model.VpnStateRepository.state.value.routeReady)
+                if (changedNetwork) {
+                    val handoff = G2RayVpnService::class.java.getDeclaredField("networkHandoffJob")
+                        .apply { isAccessible = true }.get(service) as kotlinx.coroutines.Job
+                    handoff.join()
+                    assertTrue(com.g2ray.client.model.VpnStateRepository.state.value.tunnelVerified)
+                    assertEquals("Reverify the new path without restarting its healthy core", 1, bridge.starts)
+                }
+                assertEquals(if (changedNetwork) 2 else 1, probes)
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    private class HoldFirstDispatch(private val delegate: TestDispatcher) : CoroutineDispatcher() {
+        val held = CompletableDeferred<Unit>()
+        private var task: Pair<CoroutineContext, Runnable>? = null
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (!held.isCompleted) {
+                task = context to block
+                held.complete(Unit)
+            } else delegate.dispatch(context, block)
+        }
+        fun release() {
+            val (context, block) = checkNotNull(task)
+            task = null
+            delegate.dispatch(context, block)
+        }
+    }
+
+    @Test
+    fun unresolvedPrimaryReturnsARetryableRouteFailureBeforeCoreStartup() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            endpointLookupAction = { throw java.net.UnknownHostException("Fixture DNS unavailable") }
+            try {
+                val result = invokeRoute(
+                    service, "startEngineAndVerify", profile("front.example"), tun,
+                    ActiveVpnEngine.XrayNative, 0L
+                )
+                assertFalse(result.success)
+                assertTrue(result.retryAllowed)
+                assertEquals("EndpointResolution", result.failureScope.name)
+                assertTrue(result.error?.contains("Fixture DNS unavailable") == true)
+                assertEquals(0, bridge.starts)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun unresolvedPrimaryDoesNotRepeatDnsWithAnotherPacketEngine() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            setField(service, "requestedEngineMode", VpnEngineMode.Auto)
+            var lookups = 0
+            endpointLookupAction = {
+                lookups++
+                throw java.net.UnknownHostException("Fixture DNS unavailable")
+            }
+            try {
+                val result = invokeRoute(
+                    service, "startBestEngineAndVerify", profile("front.example"), tun,
+                    0L, ActiveVpnEngine.Hev
+                )
+                assertFalse(result.success)
+                assertTrue(result.retryAllowed)
+                assertEquals(1, lookups)
+                assertEquals(0, bridge.starts)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun primaryDnsFailureTriesAnUnmeasuredIpBackupBeforeWake() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = backupRepository(service, withWorkingBackup = false)
+            bridge.rejectedAddresses = emptySet()
+            setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Working IP backup must precede Worker wake") },
+                githubWake = { _, _ -> error("Working IP backup must precede GitHub wake") }
+            )))
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            endpointLookupAction = { throw java.net.UnknownHostException("Fixture DNS unavailable") }
+            try {
+                val result = invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
+                    "Primary DNS unavailable", RouteFailureScope.XrayRoute,
+                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                )
+                assertTrue(result.success)
+                assertEquals(listOf("203.0.113.2"), bridge.addresses)
+                assertEquals("203.0.113.2", repository.profiles.value.single {
+                    it.id == repository.activeSelection.value.profileId
+                }.address)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun unresolvedBackupDoesNotPreventTryingTheNextIpProfile() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = AccountRepository(InMemorySecureStore())
+            val account = repository.addAccount("Fixture", "", "fixture-space")
+            listOf(profile("unresolved.example"), profile("203.0.113.3")).forEach { backup ->
+                repository.importProfile(account.id, backup.address, backup.rawUri, backup)
+            }
+            setField(service, "accountRepository\$delegate", lazyOf(repository))
+            setField(service, "activeAccountId", account.id)
+            setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+            bridge.rejectedAddresses = emptySet()
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            endpointLookupAction = { throw java.net.UnknownHostException("Fixture DNS unavailable") }
+            try {
+                val result = invokeOptionalRoute(service, "tryAlternativeStoredProfiles", profile(), tun, 0L, 6)
+                assertTrue(result?.success == true)
+                assertEquals(listOf("203.0.113.3"), bridge.addresses)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun cancelledEndpointResolutionNeverStartsOrRecoversAnotherEngine() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            val startup = async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                invokeRoute(service, "startBestEngineAndVerify", profile("front.example"), tun,
+                    0L, ActiveVpnEngine.Hev)
+            }
+            endpointLookupAction = { startup.cancel(kotlinx.coroutines.CancellationException("Fixture stop")) }
+            try {
+                startup.start()
+                val failure = runCatching { startup.await() }.exceptionOrNull()
+                assertTrue(failure is kotlinx.coroutines.CancellationException)
+            } finally {
+                assertEquals(0, bridge.starts)
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun preWakeRouteBudgetSkipsUnresolvedBackupsAndReachesTheIpRoute() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = wakeConfiguredBackupRepository(service, withIpBackup = true)
+            bridge.rejectedAddresses = emptySet()
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            endpointLookupAction = { throw java.net.UnknownHostException("Fixture DNS unavailable") }
+            try {
+                val result = invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
+                    "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
+                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                )
+                assertTrue(result.success)
+                assertEquals(listOf("203.0.113.3"), bridge.addresses)
+                assertEquals("203.0.113.3", repository.profiles.value.single {
+                    it.id == repository.activeSelection.value.profileId
+                }.address)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun networkChangeWhileResolvingABackupReturnsBeforeWake() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            wakeConfiguredBackupRepository(service, withIpBackup = false)
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            val generation = G2RayVpnService::class.java.getDeclaredField("underlyingNetworkGeneration")
+                .apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
+            var lookups = 0
+            endpointLookupAction = {
+                lookups++
+                if (lookups == 2) generation.incrementAndGet()
+                throw java.net.UnknownHostException("Fixture DNS unavailable")
+            }
+            try {
+                val result = invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
+                    "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
+                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                )
+                assertFalse(result.success)
+                assertTrue(result.retryAllowed)
+                assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
+                assertEquals(2, lookups)
+                assertEquals(0, bridge.starts)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    private fun wakeConfiguredBackupRepository(
+        service: G2RayVpnService, withIpBackup: Boolean
+    ): AccountRepository {
+        val repository = AccountRepository(InMemorySecureStore())
+        val account = repository.addAccount("Fixture", "", "fixture-space", wakeMode = CodespaceWakeMode.GITHUB_DIRECT)
+        repository.addApiKey(account.id, "Fixture", "fixture-only-token", kind = ApiKeyKind.GITHUB_TOKEN)
+        val backups = listOfNotNull(profile("unresolved.example"), profile("203.0.113.3").takeIf { withIpBackup })
+        backups.forEach { backup -> repository.importProfile(account.id, backup.address, backup.rawUri, backup) }
+        setField(service, "accountRepository\$delegate", lazyOf(repository))
+        setField(service, "activeAccountId", account.id)
+        setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+        setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+            workerWake = { _, _ -> error("Route/DNS recovery must precede Worker wake") },
+            githubWake = { _, _ -> error("Route/DNS recovery must precede GitHub wake") }
+        )))
+        return repository
+    }
+
+    @Test
+    fun skippedDnsBackupDoesNotIncreaseTheActualPreWakeRouteAttemptLimit() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = wakeConfiguredBackupRepository(service, withIpBackup = true)
+            val next = profile("203.0.113.4")
+            repository.importProfile(repository.activeSelection.value.accountId!!, "Next", next.rawUri, next)
+            bridge.rejectedAddresses = setOf("203.0.113.3")
+            bridge.rejectionError = "Fixture temporary network failure"
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            endpointLookupAction = { throw java.net.UnknownHostException("Fixture DNS unavailable") }
+            try {
+                val result = invokeOptionalRoute(service, "tryAlternativeStoredProfiles", profile(), tun, 0L, 1)
+                assertFalse(result?.success == true)
+                assertTrue(result?.retryAllowed == true)
+                assertEquals("Only one actual route may be tried before wake", listOf("203.0.113.3"), bridge.addresses)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun singlePreWakeAttemptKeepsTheHighestRankedRouteWhenAllBackupsUseWs() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = AccountRepository(InMemorySecureStore())
+            val account = repository.addAccount("Fixture", "", "fixture-space")
+            listOf("203.0.113.3", "203.0.113.4").forEach { address ->
+                val backup = VlessUriParser.parse(
+                    profile(address).rawUri.replace("type=xhttp", "type=ws").replace("alpn=h2", "alpn=http%2F1.1")
+                ).getOrThrow()
+                repository.importProfile(account.id, address, backup.rawUri, backup)
+            }
+            setField(service, "accountRepository\$delegate", lazyOf(repository))
+            setField(service, "activeAccountId", account.id)
+            setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+            bridge.rejectedAddresses = emptySet()
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            val result = invokeOptionalRoute(service, "tryAlternativeStoredProfiles", profile(), tun, 0L, 1)
+            assertTrue(result?.success == true)
+            assertEquals(listOf("203.0.113.3"), bridge.addresses)
+        }
+    }
+
+    @Test
+    fun lifecycleChangedDuringEndpointDnsNeverStartsTheCore() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            endpointLookupAction = { setField(service, "vpnInterface", null) }
+            try {
+                val result = invokeRoute(
+                    service, "startEngineAndVerify", profile("front.example"), tun,
+                    ActiveVpnEngine.XrayNative, 0L
+                )
+                assertFalse(result.success)
+                assertEquals("A stale DNS completion started an obsolete core", 0, bridge.starts)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun networkChangedDuringEndpointDnsNeverStartsTheOldNetworkCore() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            val generation = G2RayVpnService::class.java.getDeclaredField("underlyingNetworkGeneration")
+                .apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
+            endpointLookupAction = { generation.incrementAndGet() }
+            try {
+                val result = invokeRoute(
+                    service, "startEngineAndVerify", profile("front.example"), tun,
+                    ActiveVpnEngine.XrayNative, 0L
+                )
+                assertFalse(result.success)
+                assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
+                assertEquals(0, bridge.starts)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun endpointDnsNetworkChangeDoesNotTriggerAutoPacketEngineFallback() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
+            setField(service, "requestedEngineMode", VpnEngineMode.Auto)
+            val generation = G2RayVpnService::class.java.getDeclaredField("underlyingNetworkGeneration")
+                .apply { isAccessible = true }.get(service) as java.util.concurrent.atomic.AtomicLong
+            var lookups = 0
+            endpointLookupAction = {
+                lookups++
+                generation.incrementAndGet()
+            }
+            try {
+                val result = invokeRoute(
+                    service, "startBestEngineAndVerify", profile("front.example"), tun,
+                    0L, ActiveVpnEngine.Hev
+                )
+                assertFalse(result.success)
+                assertTrue("A network change must remain retryable", result.retryAllowed)
+                assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
+                assertEquals("Physical-network changes are not packet-engine failures", 1, lookups)
+                assertEquals(0, bridge.starts)
+            } finally {
+                endpointLookupAction = null
+                SocketProtector.vpnService = null
+                SocketProtector.updateUnderlyingNetwork(null)
+            }
+        }
+    }
+
+    @Test
+    fun rejectedCoreConfigDoesNotTryTheOtherPacketEngine() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val result = invokeRoute(
+                service, "startBestEngineAndVerify", profile(), tun, 0L, ActiveVpnEngine.Hev
+            )
+
+            assertFalse(result.retryAllowed)
+            assertEquals(RouteFailureScope.Configuration, result.failureScope)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    fun configRejectionDuringRecoveryStopsBeforeWakeOrFurtherRestarts() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = AccountRepository(InMemorySecureStore())
+            val account = repository.addAccount(
+                "Fixture", "", "fixture-space", wakeMode = CodespaceWakeMode.GITHUB_DIRECT
+            )
+            repository.addApiKey(
+                account.id, "Fixture", secret = "fixture-only-token", kind = ApiKeyKind.GITHUB_TOKEN
+            )
+            setField(service, "accountRepository\$delegate", lazyOf(repository))
+            setField(service, "activeAccountId", account.id)
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Rejected config must not call Worker") },
+                githubWake = { _, _ -> error("Rejected config must not call GitHub") }
+            )))
+            val result = invokeRoute(
+                service, "recoverRouteWithWorkerAttempt", profile(), tun, 0L,
+                "Initial route timed out", RouteFailureScope.XrayRoute,
+                WakeRetryCooldown(SystemClock::elapsedRealtime)
+            )
+
+            assertFalse(result.retryAllowed)
+            assertEquals(RouteFailureScope.Configuration, result.failureScope)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    fun malformedBackupDoesNotPreventTryingTheNextProfile() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = backupRepository(service, withWorkingBackup = true)
+            bridge.rejectedAddresses = setOf("203.0.113.2")
+            setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+
+            val result = invokeOptionalRoute(service, "tryAlternativeStoredProfiles", profile(), tun, 0L, 6)
+
+            assertTrue(result?.success == true)
+            assertEquals(listOf("203.0.113.2", "203.0.113.3"), bridge.addresses)
+            assertEquals("203.0.113.3", repository.profiles.value.single {
+                it.id == repository.activeSelection.value.profileId
+            }.address)
+        }
+    }
+
+    @Test
+    fun allMalformedBackupsDoNotOverrideTheOriginalRoutesRetryPolicy() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            backupRepository(service, withWorkingBackup = false)
+
+            val result = invokeOptionalRoute(service, "tryAlternativeStoredProfiles", profile(), tun, 0L, 6)
+
+            assertNull(result)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+    private fun backupRepository(service: G2RayVpnService, withWorkingBackup: Boolean): AccountRepository {
+        val repository = AccountRepository(InMemorySecureStore())
+        val account = repository.addAccount("Fixture", "https://worker.example", "fixture-space")
+        val malformed = profile("203.0.113.2", extra = "{\"xmux\":{\"maxConnections\":\"invalid\"}}")
+        repository.importProfile(account.id, "Bad backup", malformed.rawUri, malformed)
+        if (withWorkingBackup) {
+            val working = profile("203.0.113.3")
+            repository.importProfile(account.id, "Good backup", working.rawUri, working)
+        }
+        setField(service, "accountRepository\$delegate", lazyOf(repository))
+        setField(service, "activeAccountId", account.id)
+        return repository
+    }
+
+    private suspend fun TestScope.withRejectedConfigService(
+        runningRouteProbe: RunningRouteProbe = RunningRouteProbe { error("A rejected config must not probe the network") },
+        block: suspend (G2RayVpnService, ParcelFileDescriptor, RejectingBridge) -> Unit
+    ) {
+        val previousVpnState = com.g2ray.client.model.VpnStateRepository.state.value
+        val service = Robolectric.buildService(G2RayVpnService::class.java).create().get()
+        val pipe = ParcelFileDescriptor.createPipe()
+        val bridge = RejectingBridge()
+        val core = XrayCoreManager(
+            bridge, runningRouteProbe,
+            portAllocator = { 19090 },
+            localSocksListenerProbe = LocalSocksListenerProbe { true }
+        )
+        setField(service, "scope", backgroundScope)
+        setField(service, "core", core)
+        setField(service, "vpnInterface", pipe[0])
+        setField(service, "seamlessFailoverEnabled", false)
+        try {
+            block(service, pipe[0], bridge)
+        } finally {
+            setField(service, "vpnInterface", null)
+            core.stop()
+            service.onDestroy()
+            pipe.forEach { it.close() }
+            com.g2ray.client.model.VpnStateRepository.state.value = previousVpnState
+        }
+    }
+
+    private suspend fun invokeRoute(
+        service: G2RayVpnService, name: String, vararg arguments: Any
+    ): RunningRouteResult = invokeOptionalRoute(service, name, *arguments)!!
+
+    private suspend fun invokeOptionalRoute(
+        service: G2RayVpnService, name: String, vararg arguments: Any
+    ): RunningRouteResult? = suspendCoroutine { continuation ->
+        val method = G2RayVpnService::class.java.declaredMethods.single {
+            it.name == name && it.parameterCount == arguments.size + 1 &&
+                it.parameterTypes.last() == Continuation::class.java
+        }.apply { isAccessible = true }
+        try {
+            val result = method.invoke(service, *arguments, continuation)
+            if (result !== COROUTINE_SUSPENDED) continuation.resume(result as RunningRouteResult?)
+        } catch (error: InvocationTargetException) {
+            continuation.resumeWithException(error.targetException)
+        }
+    }
+
+    private fun setField(service: G2RayVpnService, name: String, value: Any?) {
+        G2RayVpnService::class.java.getDeclaredField(name)
+            .apply { isAccessible = true }.set(service, value)
+    }
+
+    private fun profile(address: String = "203.0.113.1", extra: String? = null): G2RayProfile = VlessUriParser.parse(
+        "vless://00000000-0000-4000-8000-000000000001@$address:443" +
+            "?encryption=none&security=tls&sni=validation.example&host=validation.example" +
+            "&alpn=h2&type=xhttp&path=%2F&mode=packet-up" +
+            (extra?.let { "&extra=${android.net.Uri.encode(it)}" } ?: "")
+    ).getOrThrow()
+
+    private class RejectingBridge : XrayBridge {
+        var starts = 0
+        val addresses = mutableListOf<String>()
+        var rejectedAddresses: Set<String>? = null
+        var rejectionError = "infra/conf: Failed to build transport config"
+        var running = false
+        override fun isAvailable() = true
+        override fun capabilities(): XrayRuntimeCapabilities = error("Unexpected capability check")
+        override fun registerDialerController(protectFd: (Int) -> Boolean) = Unit
+        override fun registerListenerController(protectFd: (Int) -> Boolean) = Unit
+        override fun setTunFd(fd: Int) = Unit
+        override fun newRunFromJsonRequest(datDir: String, configJson: String) = configJson
+        override fun runFromJson(base64Request: String): XrayCallResult {
+            starts++
+            val address = JSONObject(base64Request).getJSONArray("outbounds").getJSONObject(0)
+                .getJSONObject("settings").getJSONArray("vnext").getJSONObject(0).getString("address")
+            addresses += address
+            running = rejectedAddresses?.contains(address) == false
+            return XrayCallResult(running, if (running) null else rejectionError)
+        }
+        override fun ping(base64Request: String): XrayPingResult = error("Unexpected ping")
+        override fun stop(): XrayCallResult {
+            running = false
+            return XrayCallResult(true, null)
+        }
+        override fun getState() = running
+    }
+
+    @Implements(Network::class)
+    class EndpointNetworkShadow {
+        @Implementation
+        fun getAllByName(host: String): Array<InetAddress> {
+            endpointLookupAction?.invoke()
+            return arrayOf(InetAddress.getByAddress(byteArrayOf(203.toByte(), 0, 113, 1)))
+        }
+    }
+
+    @Implements(DnsResolver::class, minSdk = 29)
+    class EndpointResolverShadow {
+        companion object {
+            @JvmStatic
+            @Implementation
+            fun getInstance(): DnsResolver = Shadow.newInstanceOf(DnsResolver::class.java)
+        }
+
+        @Implementation
+        fun query(network: Network?, host: String, flags: Int, executor: Executor,
+                  cancellation: CancellationSignal?, callback: DnsResolver.Callback<List<InetAddress>>) {
+            endpointLookupAction?.invoke()
+            executor.execute {
+                callback.onAnswer(listOf(InetAddress.getByAddress(byteArrayOf(203.toByte(), 0, 113, 1))), 0)
+            }
+        }
+    }
+
+    private companion object {
+        var endpointLookupAction: (() -> Unit)? = null
+    }
+}

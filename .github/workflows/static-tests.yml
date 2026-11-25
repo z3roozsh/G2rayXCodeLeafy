@@ -1,0 +1,178 @@
+name: Static Tests
+
+on:
+  push:
+    paths-ignore:
+      - "assets/**"
+  pull_request:
+    paths-ignore:
+      - "assets/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js for Worker tooling
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/codespace-waker/package-lock.json
+
+      - name: Set up Go for the standalone diagnostic fixtures
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.3"
+          cache: false
+
+      - name: Install Worker dependencies
+        working-directory: worker/codespace-waker
+        run: npm ci
+
+      - name: Syntax check panel
+        run: |
+          bash -n ./g2ray.sh
+          bash -n ./scripts/post-start.sh
+          bash -n ./.devcontainer/build-xray.sh
+          bash -n ./tests/g2ray_static_tests.sh
+          bash -n ./tests/g2ray_behavior_tests.sh
+          python3 ./tests/xray_upload_queue_validation.py --help >/dev/null
+          python3 ./tests/xray_authenticated_transport_check.py --help >/dev/null
+          python3 ./tests/xray_client_failure_validation.py --help >/dev/null
+          python3 ./tests/xray_isolated_server_pair_check.py --help >/dev/null
+
+      - name: Syntax check Worker
+        working-directory: worker/codespace-waker
+        run: npm run check
+
+      - name: Run static regression tests
+        run: bash ./tests/g2ray_static_tests.sh
+
+      - name: Verify hobby tunnel compatibility without synthetic keep-alive
+        run: bash ./tests/hosting_policy_tests.sh
+
+      - name: Run behavior regression tests
+        run: |
+          # Linux hosts need not provide the legacy python alias.
+          python() { printf 'Unexpected bare python invocation\n' >&2; return 127; }
+          export -f python
+          bash ./tests/g2ray_behavior_tests.sh
+
+      - name: Verify exit-country diagnostics without Internet requests
+        run: bash ./tests/exit_location_tests.sh
+
+      - name: Run Worker behavior tests
+        working-directory: worker/codespace-waker
+        run: npm test
+
+      - name: Run deterministic benchmark budgets
+        run: bash ./g2ray.sh bench --json --mock
+
+      - name: Validate retained HTTP/2 diagnostic without Internet traffic
+        run: |
+          go test -race ./tests/xray_retained_http_check.go ./tests/xray_retained_http_check_test.go
+          python3 tests/xray_authenticated_transport_check_test.py
+          python3 tests/xray_isolated_server_pair_check_test.py
+          python3 tests/native_checkout_eol_test.py
+          python3 tests/analyze_vpn_load_test.py
+          python3 tests/synthetic_integrity_endpoint_test.py
+
+  xray-core-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Go for the owned server/client fixture
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.3"
+          cache: false
+      - name: Validate the pinned core and saturated upload expiry
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^ARG XRAY_VERSION=(v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p' .devcontainer/Dockerfile)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --location --retry 2 --max-time 180 --silent --show-error \
+            "https://github.com/XTLS/Xray-core/releases/download/${version}/Xray-linux-64.zip" -o "$tmp/release.zip"
+          curl --fail --location --retry 2 --max-time 60 --silent --show-error \
+            "https://github.com/XTLS/Xray-core/releases/download/${version}/Xray-linux-64.zip.dgst" -o "$tmp/release.zip.dgst"
+          hash=$(awk -F'= ' '/^SHA2-256=/{print $2}' "$tmp/release.zip.dgst")
+          [[ "$hash" =~ ^[0-9a-fA-F]{64}$ ]]
+          printf '%s  %s\n' "$hash" "$tmp/release.zip" | sha256sum -c -
+          unzip -q "$tmp/release.zip" -d "$tmp/core"
+          chmod +x "$tmp/core/xray"
+          python3 tests/xray_upload_queue_validation.py "$tmp/core/xray"
+          python3 tests/xray_client_failure_validation.py "$tmp/core/xray"
+          bash tests/g2ray_option_matrix.sh "$tmp/core/xray"
+          go build -o "$tmp/retained-http-probe" tests/xray_retained_http_check.go
+          python3 tests/xray_isolated_server_pair_check.py "$tmp/core/xray" \
+            "$tmp/retained-http-probe" --loopback-baseline --idle-seconds 0
+          python3 tests/xray_isolated_server_pair_check.py "$tmp/core/xray" \
+            "$tmp/retained-http-probe" --loopback-baseline --idle-seconds 70 \
+            --transport ws --ws-early-data-bytes 2560
+
+  maintained-server-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Build and verify the maintained server image
+        run: |
+          docker build --tag g2ray-ws-verified --file .devcontainer/Dockerfile .devcontainer
+          docker run --rm g2ray-ws-verified /usr/local/bin/xray version
+          docker run --rm g2ray-ws-verified sh -eu -c '
+            cd /usr/local/bin
+            expected=$(sed -n "s/^xray.sha256=//p" /usr/local/share/g2ray/xray-build.properties)
+            test -n "$expected"
+            printf "%s  xray\n" "$expected" | sha256sum -c -
+            test -x /usr/local/lib/g2ray/xray-official'
+          docker run --rm --entrypoint python3 -v "$PWD/tests:/audit:ro" g2ray-ws-verified \
+            /audit/xray_xhttp_handshake_check.py /usr/local/bin/xray
+
+  extended-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: fast-tests
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js for Worker tooling
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/codespace-waker/package-lock.json
+
+      - name: ShellCheck critical issues
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -S error ./g2ray.sh ./scripts/post-start.sh ./.devcontainer/build-xray.sh ./tests/*.sh
+
+      - name: Wrangler dry-run bundle check
+        working-directory: worker/codespace-waker
+        run: |
+          npm ci
+          npm run dry-run
