@@ -54,11 +54,14 @@ class ProjectVersionsDeviceTest {
             assertEquals(expectedRevision, status.reviewedHead)
             assertTrue("Expected the private main repository", status.privateMain)
             assertFalse("A repository already at the published commit must not request a push", status.canRequestUpdate)
+            if (args.getString("expectCheckoutReceipt") == "true") {
+                assertTrue("The Codespace did not confirm the published checkout", status.checkoutConfirmedAt != null)
+            }
             assertEquals(expectedRevision, BuildConfig.PROJECT_SOURCE_REVISION)
             assertEquals("Version check changed the active account/config", selection, repository.activeSelection.value)
             val report = android.os.Bundle().apply {
                 putString("stream", "\nPROJECT_VERSIONS matched=true apk_commit_verified=true " +
-                    "workflow_readable=${status.workflowReady} checkout_reported=${status.checkout != null} " +
+                    "workflow_readable=${status.workflowReady} checkout_confirmed=${status.checkoutConfirmedAt != null} " +
                     "selection_unchanged=true\n")
             }
             instrumentation.sendStatus(2, report)

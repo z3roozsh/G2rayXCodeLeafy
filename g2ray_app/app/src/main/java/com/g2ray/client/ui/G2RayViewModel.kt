@@ -823,21 +823,30 @@ class G2RayViewModel internal constructor(
         return repository.enabledApiKey(accountId, ApiKeyKind.GITHUB_TOKEN)
     }
 
-    internal suspend fun checkProjectVersions(accountId: String): MobileVersionResult {
+    internal suspend fun checkProjectVersions(accountId: String, publisherAccountId: String? = null): MobileVersionResult {
         val name = accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim().orEmpty()
         val token = githubTokenFor(accountId)?.encryptedValue.orEmpty()
-        return mobileUpdates.check(name, token)
+        val sourceToken = publisherAccountId?.let(::githubTokenFor)?.encryptedValue ?: token
+        return mobileUpdates.check(name, token, sourceToken)
     }
 
-    internal suspend fun requestProjectUpdate(accountId: String, status: MobileVersionStatus): MobileUpdateResult {
+    internal suspend fun requestProjectUpdate(
+        accountId: String,
+        publisherAccountId: String?,
+        status: MobileVersionStatus
+    ): MobileUpdateResult {
         val name = accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim()
         if (name != status.codespace) return MobileUpdateResult.Rejected("The saved Codespace changed. Recheck versions.")
         // Re-resolve the repository using the current saved account before a write.
         val token = githubTokenFor(accountId)?.encryptedValue.orEmpty()
-        val now = (mobileUpdates.check(status.codespace, token) as? MobileVersionResult.Checked)?.status
+        val publisherToken = publisherAccountId?.let(::githubTokenFor)?.encryptedValue ?: token
+        val now = (mobileUpdates.check(status.codespace, token, publisherToken) as? MobileVersionResult.Checked)?.status
             ?: return MobileUpdateResult.Rejected("GitHub status could not be rechecked.")
-        if (now != status || accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim() != status.codespace ||
-            githubTokenFor(accountId)?.encryptedValue != token
+        if (!now.repo.matches(status.repo) || now.repositoryHead != status.repositoryHead ||
+            now.reviewedHead != status.reviewedHead || !now.canRequestUpdate ||
+            accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim() != status.codespace ||
+            githubTokenFor(accountId)?.encryptedValue != token ||
+            (publisherAccountId?.let(::githubTokenFor)?.encryptedValue ?: token) != publisherToken
         ) return MobileUpdateResult.Rejected("The account or version changed. Recheck before updating.")
         return mobileUpdates.request(now, token)
     }

@@ -78,7 +78,7 @@ if command -v flock >/dev/null; then
     [[ "$(receive status)" == "checkout=$release mobile_updates=true" ]]
     [[ "$(cat "$workspace/data/config.json")" == existing-local-fixture ]]
     [[ "$(cat "$workspace/configs.txt")" == existing-local-export ]]
-    [[ -z "$(receive pull)" ]]
+    [[ "$(receive pull)" == "checkout=$release" ]]
     receive disable >/dev/null
     [[ "$(receive status)" == "checkout=$release mobile_updates=false" ]]
     printf 'PASS: clean-only, same-origin, config-preserving checkout and idempotence\n'
@@ -104,3 +104,42 @@ reject publish "$release" "$(git -C "$publisher" rev-parse HEAD)" "$publisher"
 grep -q 'diverged' "$scratch/output"
 [[ "$(remote_head)" == "$release" ]]
 printf 'PASS: protected runtime paths and diverged history fail closed\n'
+
+(
+    export G2RAY_SOURCE_ONLY=1 G2RAY_DATA_DIR="$scratch/receipt-data" G2RAY_LOG_DIR="$scratch/receipt-logs"
+    source "$ROOT/g2ray.sh"
+    identity=1234567890abcdef12345678
+    body="g2ray-checkout-v1 $identity $release"
+    comment_status=private_malformed
+    run_gh() {
+        case "$*" in
+            "api repos/$repo --jq .private")
+                if [[ "$comment_status" == public ]]; then printf 'false\n'; else printf 'true\n'; fi
+                ;;
+            "api repos/$repo/commits/$release/comments?per_page=100")
+                case "$comment_status" in
+                    private_malformed) printf '{}\n' ;;
+                    already_reported) jq -nc --arg body "$body" '[{id:1,body:$body}]' ;;
+                    *) printf '[]\n' ;;
+                esac
+                ;;
+            "api -X POST repos/$repo/commits/$release/comments -f body=$body")
+                printf 'posted\n' >> "$scratch/comment-posts"
+                jq -nc --arg body "$body" --arg sha "$release" '{body:$body,commit_id:$sha}'
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    mkdir -p "$G2RAY_DATA_DIR"
+    if publish_mobile_checkout_receipt "$repo" "$release" "$identity"; then exit 1; fi
+    comment_status=public
+    if publish_mobile_checkout_receipt "$repo" "$release" "$identity"; then exit 1; fi
+    [[ ! -e "$scratch/comment-posts" ]]
+    comment_status=valid
+    publish_mobile_checkout_receipt "$repo" "$release" "$identity"
+    [[ "$(cat "$G2RAY_DATA_DIR/mobile-update-receipt")" == "$repo $identity $release" ]]
+    comment_status=already_reported
+    publish_mobile_checkout_receipt "$repo" "$release" "$identity"
+    [[ "$(wc -l < "$scratch/comment-posts")" -eq 1 ]]
+)
+printf 'PASS: receipts require a private repo, valid reply, and do not repost an existing receipt\n'

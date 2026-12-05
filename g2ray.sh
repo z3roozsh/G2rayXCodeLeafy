@@ -3728,9 +3728,31 @@ self_heal_once() {
     fi
 }
 
+publish_mobile_checkout_receipt() {
+    local repo=$1 checked=$2 identity=$3 body response exists receipt
+    body="g2ray-checkout-v1 $identity $checked"
+    [[ "$(run_gh api "repos/$repo" --jq '.private' 2>/dev/null)" == true ]] || return 1
+    response=$(run_gh api "repos/$repo/commits/$checked/comments?per_page=100" 2>/dev/null) || return 1
+    exists=$(jq -r --arg body "$body" 'if type == "array" then
+        any(.[]; .body == $body and (.id | type == "number"))
+        else error("Expected a comment list") end' <<< "$response" 2>/dev/null) || return 1
+    if [[ "$exists" == false ]]; then
+        response=$(run_gh api -X POST "repos/$repo/commits/$checked/comments" -f "body=$body" 2>/dev/null) || return 1
+        jq -e --arg body "$body" --arg sha "$checked" '.body == $body and .commit_id == $sha' \
+            <<< "$response" >/dev/null 2>&1 || return 1
+    fi
+    receipt=$(mktemp "$DATA_DIR/mobile-update-receipt.XXXXXX") || return 1
+    if ! printf '%s %s %s\n' "$repo" "$identity" "$checked" > "$receipt" ||
+        ! mv -f -- "$receipt" "$DATA_DIR/mobile-update-receipt"; then
+        rm -f -- "$receipt"
+        return 1
+    fi
+}
+
 _background_tasks() {
     set +e
     local tick=0 health_tick=0 export_tick=0 route_tick=0 version_tick=0
+    local mobile_update mobile_repo mobile_sha mobile_identity mobile_receipt mobile_now receipt_retry_at=0
     write_background_supervisor_heartbeat \
         || log_event ERROR "background heartbeat_write_failed phase=startup"
     if [[ -f "$CONFIG_FILE" ]]; then
@@ -3757,10 +3779,25 @@ _background_tasks() {
             exit 0
         fi
         if [[ "$G2RAY_CODESPACES_HOST" == 1 && -f "$DATA_DIR/mobile-update-origin" && -r "$BASE_DIR/scripts/mobile-update.sh" ]]; then
-            local mobile_update
             mobile_update=$(G2RAY_DATA_DIR="$DATA_DIR" bash "$BASE_DIR/scripts/mobile-update.sh" pull 2>/dev/null)
-            if [[ "$mobile_update" =~ ^updated=[0-9a-f]{40}$ ]]; then
-                log_event INFO "mobile_update $mobile_update action=checkout_only"
+            if [[ "$mobile_update" =~ ^(updated|checkout)=([0-9a-f]{40})$ ]] && valid_codespace_name "$CODESPACE_NAME"; then
+                mobile_sha="${mobile_update#*=}"
+                if [[ "$mobile_update" == updated=* ]]; then
+                    log_event INFO "mobile_update $mobile_update action=checkout_only"
+                    receipt_retry_at=0
+                fi
+                mobile_now=$(date +%s)
+                mobile_repo=$(cat "$DATA_DIR/mobile-update-origin" 2>/dev/null)
+                if [[ "$mobile_repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/G2rayXCodeLeafy$ && "$mobile_now" =~ ^[0-9]+$ ]] &&
+                    (( mobile_now >= receipt_retry_at )); then
+                    mobile_identity=$(printf '%s' "$CODESPACE_NAME" | sha256sum | cut -c1-24)
+                    mobile_receipt=$(cat "$DATA_DIR/mobile-update-receipt" 2>/dev/null)
+                    if [[ "$mobile_identity" =~ ^[0-9a-f]{24}$ && "$mobile_receipt" != "$mobile_repo $mobile_identity $mobile_sha" ]]; then
+                        receipt_retry_at=$(( mobile_now + 300 ))
+                        run_with_deadline 12 publish_mobile_checkout_receipt "$mobile_repo" "$mobile_sha" "$mobile_identity" ||
+                            log_event WARN "mobile_update receipt_unavailable action=retry_later"
+                    fi
+                fi
             fi
         fi
         (( ++version_tick >= G2RAY_SUPERVISOR_VERSION_CHECK_TICKS )) && { version_tick=0; supervisor_reexec_if_stale || true; }

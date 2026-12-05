@@ -4,6 +4,7 @@ import com.squareup.moshi.Json
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import okio.ByteString.Companion.encodeUtf8
 import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.GET
@@ -15,6 +16,7 @@ private const val WORKFLOW = "g2ray-mobile-update.yml"
 private val shaPattern = Regex("[0-9a-f]{40}")
 private val ownerPattern = Regex("[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 private val codespacePattern = Regex("[a-zA-Z0-9][a-zA-Z0-9-]{0,127}")
+private val utcTimestampPattern = Regex("\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ")
 
 @ConsistentCopyVisibility
 internal data class MobileUpdateRepository private constructor(val owner: String, val name: String) {
@@ -61,6 +63,7 @@ internal data class MobileCommitDocument(val sha: String? = null)
 internal data class MobileRefDocument(val ref: String? = null, @param:Json(name = "object") val target: MobileCommitDocument? = null)
 internal data class MobileWorkflowDocument(val state: String? = null)
 internal data class MobileWorkflowRequest(val ref: String, val inputs: Map<String, String>)
+internal data class MobileCheckoutReceipt(val body: String? = null, val commit_id: String? = null, val created_at: String? = null)
 
 internal interface GitHubMobileUpdatesApi {
     @GET("user/codespaces/{codespace}")
@@ -71,6 +74,14 @@ internal interface GitHubMobileUpdatesApi {
 
     @GET("repos/{owner}/{repo}/actions/workflows/$WORKFLOW")
     suspend fun workflow(@Path("owner") owner: String, @Path("repo") repo: String, @Header("Authorization") auth: String): Response<MobileWorkflowDocument>
+
+    @GET("repos/{owner}/{repo}/commits/{commit}/comments?per_page=100")
+    suspend fun receipts(
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("commit") commit: String,
+        @Header("Authorization") auth: String
+    ): Response<List<MobileCheckoutReceipt>>
 
     @POST("repos/{owner}/{repo}/actions/workflows/$WORKFLOW/dispatches")
     suspend fun dispatch(
@@ -90,7 +101,8 @@ internal data class MobileVersionStatus(
     val reviewedHead: String?,
     val checkout: MobileCheckoutDocument?,
     val privateMain: Boolean,
-    val workflowReady: Boolean
+    val workflowReady: Boolean,
+    val checkoutConfirmedAt: String? = null
 ) {
     val canRequestUpdate: Boolean get() = privateMain && workflowReady &&
         checkout?.cleanMain == true && reviewedHead != null && repositoryHead != reviewedHead
@@ -107,7 +119,7 @@ internal sealed interface MobileUpdateResult {
 }
 
 internal class GitHubMobileUpdates(private val api: GitHubMobileUpdatesApi, private val publisher: MobileUpdateRepository) {
-    suspend fun check(codespace: String, token: String): MobileVersionResult = safeVersionCall {
+    suspend fun check(codespace: String, token: String, publisherToken: String = token): MobileVersionResult = safeVersionCall {
         if (!codespacePattern.matches(codespace) || token.isBlank()) {
             return@safeVersionCall MobileVersionResult.Unavailable("Add the Codespace name and its GitHub token to this account.")
         }
@@ -124,15 +136,24 @@ internal class GitHubMobileUpdates(private val api: GitHubMobileUpdatesApi, priv
         val privateMain = repoDocument?.isPrivate == true
         coroutineScope {
             val remote = async { readMain(repo, auth) }
-            val release = if (repo.matches(publisher)) remote else async { optionalRead { readMain(publisher, auth) } }
+            val release = if (repo.matches(publisher)) remote else async {
+                optionalRead { readMain(publisher, "Bearer ${publisherToken.trim()}") }
+            }
             val action = async {
                 privateMain && optionalRead { api.workflow(repo.owner, repo.name, auth).validBody()?.state } == "active"
             }
             val head = remote.await() ?: return@coroutineScope MobileVersionResult.Unavailable(
                 "Could not verify the account repository's main commit."
             )
+            val confirmation = if (privateMain) optionalRead {
+                val expected = checkoutReceiptBody(codespace, head)
+                api.receipts(repo.owner, repo.name, head, auth).validBody()
+                    ?.asSequence()?.filter { it.commit_id == head && it.body == expected }
+                    ?.mapNotNull { it.created_at?.takeIf(utcTimestampPattern::matches) }
+                    ?.maxOrNull()
+            } else null
             MobileVersionResult.Checked(MobileVersionStatus(
-                codespace, host.state, repo, publisher, head, release.await(), host.git_status, privateMain, action.await()
+                codespace, host.state, repo, publisher, head, release.await(), host.git_status, privateMain, action.await(), confirmation
             ))
         }
     }
@@ -193,3 +214,6 @@ internal class GitHubMobileUpdates(private val api: GitHubMobileUpdatesApi, priv
         else -> "$operation could not be verified (HTTP $code)."
     }
 }
+
+internal fun checkoutReceiptBody(codespace: String, sha: String): String =
+    "g2ray-checkout-v1 ${codespace.encodeUtf8().sha256().hex().take(24)} $sha"

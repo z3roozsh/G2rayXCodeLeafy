@@ -81,7 +81,10 @@ case "${1:-}" in
         remote_ref=$(timeout --kill-after=2 8 git -C "$ROOT" ls-remote --exit-code origin refs/heads/main)
         IFS=$'\t' read -r target ref <<< "$remote_ref"
         [[ "$target" =~ $SHA_PATTERN && "$ref" == refs/heads/main ]] || fail "Invalid remote revision."
-        [[ "$before" != "$target" ]] || exit 0
+        if [[ "$before" == "$target" ]]; then
+            printf 'checkout=%s\n' "$before"
+            exit 0
+        fi
         timeout --kill-after=2 15 git -C "$ROOT" fetch --quiet --no-tags --no-recurse-submodules origin refs/heads/main
         [[ "$(git_here rev-parse --verify FETCH_HEAD)" == "$target" ]] || fail "Remote branch moved; retry later."
         require_safe_update "$before" "$target"

@@ -1,6 +1,7 @@
 package com.g2ray.client.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,6 +14,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -31,6 +34,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
@@ -53,10 +57,19 @@ internal fun ProjectVersionsScreen(vm: G2RayViewModel, accountId: String, onBack
     val keys by vm.apiKeys.collectAsStateWithLifecycle()
     val connection by VpnStateRepository.state.collectAsStateWithLifecycle()
     val account = accounts.firstOrNull { it.id == accountId }
-    val key = keys.filter { it.accountId == accountId && it.kind == ApiKeyKind.GITHUB_TOKEN && it.enabled }
+    val githubKeys = keys.filter { it.kind == ApiKeyKind.GITHUB_TOKEN && it.enabled }
+    fun accountKey(id: String?) = githubKeys.filter { it.accountId == id }
         .minWithOrNull(compareBy({ it.priority }, { it.createdAt }))
+    val key = accountKey(accountId)
     val codespace = account?.codespaceName
-    var result by remember(accountId, codespace, key?.id, key?.updatedAt) { mutableStateOf<MobileVersionResult?>(null) }
+    val sourceChoices = accounts.filter { it.id != accountId && accountKey(it.id) != null }
+    var publisherAccountId by rememberSaveable(accountId) { mutableStateOf<String?>(null) }
+    val selectedPublisher = sourceChoices.firstOrNull { it.id == publisherAccountId }
+    val publisherKey = accountKey(selectedPublisher?.id)
+    var choosingPublisher by remember { mutableStateOf(false) }
+    var result by remember(accountId, codespace, key?.id, key?.updatedAt, publisherKey?.id, publisherKey?.updatedAt) {
+        mutableStateOf<MobileVersionResult?>(null)
+    }
     var refresh by remember { mutableIntStateOf(0) }
     var checking by remember { mutableStateOf(true) }
     var submitting by remember { mutableStateOf(false) }
@@ -65,9 +78,9 @@ internal fun ProjectVersionsScreen(vm: G2RayViewModel, accountId: String, onBack
     val scope = rememberCoroutineScope()
     val browser = LocalUriHandler.current
 
-    LaunchedEffect(accountId, codespace, key?.id, key?.updatedAt, refresh) {
+    LaunchedEffect(accountId, codespace, key?.id, key?.updatedAt, publisherKey?.id, publisherKey?.updatedAt, refresh) {
         checking = true
-        result = vm.checkProjectVersions(accountId)
+        result = vm.checkProjectVersions(accountId, selectedPublisher?.id)
         checking = false
     }
 
@@ -108,6 +121,26 @@ internal fun ProjectVersionsScreen(vm: G2RayViewModel, accountId: String, onBack
                         else -> "Repository and published source differ"
                     }
                     Text(repoLabel, style = MaterialTheme.typography.bodyMedium)
+                    if (!checked.repo.matches(checked.publisher) && sourceChoices.isNotEmpty()) {
+                        Box {
+                            OutlinedButton(
+                                onClick = { choosingPublisher = true },
+                                enabled = !checking && !submitting
+                            ) { Text("Source access: ${selectedPublisher?.displayName ?: "This account"}") }
+                            DropdownMenu(expanded = choosingPublisher, onDismissRequest = { choosingPublisher = false }) {
+                                DropdownMenuItem(text = { Text("This account") }, onClick = {
+                                    choosingPublisher = false
+                                    publisherAccountId = null
+                                })
+                                sourceChoices.forEach { source ->
+                                    DropdownMenuItem(text = { Text(source.displayName) }, onClick = {
+                                        choosingPublisher = false
+                                        publisherAccountId = source.id
+                                    })
+                                }
+                            }
+                        }
+                    }
                     Text("Codespace checkout", style = MaterialTheme.typography.titleMedium)
                     SelectionContainer { Text(checked.codespace, style = MaterialTheme.typography.bodyMedium) }
                     Text(checkoutLabel(checked), style = MaterialTheme.typography.bodyMedium)
@@ -155,7 +188,7 @@ internal fun ProjectVersionsScreen(vm: G2RayViewModel, accountId: String, onBack
                     submitting = true
                     scope.launch {
                         try {
-                            submission = vm.requestProjectUpdate(accountId, checked)
+                            submission = vm.requestProjectUpdate(accountId, selectedPublisher?.id, checked)
                         } finally {
                             submitting = false
                         }
@@ -189,12 +222,14 @@ internal fun checkoutLabel(status: MobileVersionStatus): String {
     if (status.codespaceState?.lowercase() !in setOf("available", "running")) {
         return "GitHub state: ${status.codespaceState ?: "unknown"}. Live checkout not verified."
     }
-    if (workspace == null) return "GitHub did not report checkout status."
-    if (workspace.ref != "main") return "GitHub did not report a main checkout."
-    if (workspace.has_uncommitted_changes == true || workspace.has_unpushed_changes == true ||
-        (workspace.ahead ?: 0) > 0
+    if (workspace?.ref != null && workspace.ref != "main") return "GitHub did not report a main checkout."
+    if (workspace?.has_uncommitted_changes == true || workspace?.has_unpushed_changes == true ||
+        (workspace?.ahead ?: 0) > 0
     ) return "Local changes or unpushed commits; automatic pull blocked."
-    if (!workspace.cleanMain) return "GitHub did not confirm checkout state."
-    return if (workspace.behind == 0) "GitHub reports the checkout is current with its repository."
-    else "GitHub reports the checkout is ${workspace.behind} commit(s) behind its repository."
+    if (workspace?.behind != null && workspace.behind > 0) {
+        return "GitHub reports the checkout is ${workspace.behind} commit(s) behind its repository."
+    }
+    return status.checkoutConfirmedAt?.let {
+        "Codespace confirmed ${status.repositoryHead.take(12)} at $it."
+    } ?: "Checkout version not confirmed. GitHub's ahead/behind count may be stale."
 }

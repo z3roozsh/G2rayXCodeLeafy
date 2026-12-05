@@ -207,6 +207,59 @@ local recovery and route fallback continue. Healthy tunnels keep their normal
 probe interval. No alarm, periodic wake request, or synthetic activity is
 added. Missing or unusable timing data keeps the existing recovery order.
 
+## Updates From Android
+
+Open **Settings > Versions** on the intended account. The screen distinguishes
+the installed APK's source commit, the account repository's `main`, the
+published source, and the Codespace checkout receipt. Cached GitHub checkout
+counters do not prove that a version was applied. It
+does not change the active VPN, guess a repository from a profile address, or
+claim that Xray was rebuilt. A closed Versions screen does not poll.
+
+The trusted publisher is recorded in `mobile-release-repo.txt`. Publish
+reviewed changes there first. For a different **private** account repository,
+the phone can request the **Mobile project update** workflow after confirmation.
+GitHub checks both exact commits and pushes only a descendant of the existing
+`main`. A changed ref, divergent history, protected runtime file, or workflow
+change is refused. Local work and prior history are never overwritten. An
+accepted request means queued, not applied; check Actions and refresh Versions.
+
+### One-Time Account Setup
+
+1. Seed the private destination repository with this reviewed workflow and a
+   common history with the publisher. For an independent existing repository,
+   review the merge on a computer first. Do not force-push.
+2. Keep the existing Codespace profile and verify its **89-minute** idle
+   timeout. While the Codespace is running, enable checkout updates:
+
+   ```bash
+   bash scripts/mobile-update.sh enable
+   bash scripts/mobile-update.sh status
+   ```
+
+   The existing supervisor checks the enrolled origin's `main` at its normal
+   minute-scale interval. It only pulls a clean `main` with a fast-forward, and
+   it does not start a stopped Codespace, alter the UUID or config, restart
+   Xray, or add keep-alive traffic. To turn it off, use
+   `bash scripts/mobile-update.sh disable`. A private commit comment records
+   only the confirmed SHA and a hash of the Codespace identity. The receipt
+   describes the checkout at that time, not a live process. Check the actual installed Xray
+   version separately in server diagnostics; an image update needs a planned
+   rebuild.
+3. Keep the destination account's saved GitHub credential scoped to this
+   project. The version check needs Codespaces and repository read access.
+   Dispatch needs **Actions: write**; a read-only wake credential can use
+   **Open GitHub Actions** and the authorized browser session instead.
+4. For a separate private publisher, choose its saved GitHub account as the
+   source reader in Versions if the destination credential cannot read it.
+   In the destination repository's Actions secrets, configure
+   `G2RAY_RELEASE_READ_TOKEN` with **Contents: read** for only the publisher.
+   Same-repository updates require no additional secret. Never put a token in
+   source, a VPN profile, logs, or chat.
+
+This updates project source, not the installed APK. APK upgrades require a new
+build signed with the existing app's signing key.
+
 ## Private Local Exports
 
 This project intentionally does not publish a raw GitHub subscription URL.
