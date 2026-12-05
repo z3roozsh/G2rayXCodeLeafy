@@ -13,6 +13,7 @@ tests/*.sh text eol=lf
 *.toml text eol=lf
 *.toml.example text eol=lf
 *.yml text eol=lf
+g2ray_app/app/src/main/assets/g2ray-routing/*.dat binary
 LICENSE text eol=lf
 .devcontainer/Dockerfile text eol=lf
 .gitignore text eol=lf

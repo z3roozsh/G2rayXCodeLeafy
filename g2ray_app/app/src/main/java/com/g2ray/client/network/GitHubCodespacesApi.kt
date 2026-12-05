@@ -376,7 +376,9 @@ class GitHubCodespaceCoordinator(
                                 uncertainStartFailure = "GitHub returned an unconfirmed start response"
                             } else {
                                 val startedState = started.state.orEmpty().trim().lowercase()
-                                if (startedState == "available" && started.pending_operation != true) {
+                                if ((startedState == "available" || startedState == "running") &&
+                                    started.pending_operation != true
+                                ) {
                                     rememberRetryBoundary(credential, retryAfterMs)
                                     return GitHubCodespaceOutcome.Ready(started)
                                 }

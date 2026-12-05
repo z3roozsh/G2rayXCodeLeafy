@@ -204,6 +204,14 @@ jobs:
             }
           done
           printf 'Validated all %s option-matrix configurations.\n' "${#option_fixtures[@]}"
+          routing_fixtures=(app/build/vpn-config-fixtures/routing/*.json)
+          if [[ ${#routing_fixtures[@]} -ne 2 ]]; then
+            printf 'Expected both custom-routing engine fixtures; found %s.\n' "${#routing_fixtures[@]}" >&2
+            exit 1
+          fi
+          for config in "${routing_fixtures[@]}"; do
+            XRAY_LOCATION_ASSET="$PWD/app/src/main/assets/g2ray-routing" "$tmp/core/xray" run -test -config "$config"
+          done
       - name: Test release-schema and native-bundle gates
         run: bash ./gradlew -p buildSrc test --no-daemon --console=plain
       - name: Preserve Android test and lint evidence

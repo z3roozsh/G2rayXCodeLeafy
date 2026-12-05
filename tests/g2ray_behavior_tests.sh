@@ -934,9 +934,12 @@ test_stop_xray_succeeds_when_engine_is_already_stopped() {
         owned_xray_pids() { return 0; }
         save_xray_stats() { return 0; }
 
+        mark_active_traffic
+        [[ -s "$ACTIVE_TRAFFIC_STAMP_FILE" ]] || fail "could not prepare previous traffic stamp"
         stop_xray || fail "stop_xray returned failure when there was no owned Xray process"
+        [[ ! -e "$ACTIVE_TRAFFIC_STAMP_FILE" ]] || fail "old traffic could defer repair after a stopped engine"
     )
-    pass "stop_xray succeeds when engine is already stopped"
+    pass "stop_xray succeeds when already stopped and discards traffic from the old runtime"
 }
 
 test_port_visibility_cache_is_scoped_by_codespace_and_port() {
@@ -1467,6 +1470,14 @@ stat: <
   name: "user>>>user@G2rayXCodeLeafy>>>traffic>>>uplink"
   value: 300
 >
+stat: <
+  name: "inbound>>>api>>>traffic>>>uplink"
+  value: 900
+>
+stat: <
+  name: "inbound>>>vless-in-other>>>traffic>>>downlink"
+  value: 5000
+>
 EOF
 SH
     chmod +x "$fake_xray"
@@ -1483,8 +1494,137 @@ SH
 
     usage=$(get_data_usage)
     [[ "$usage" == "1500 300" ]] || fail "data usage should count inbound counters once, got: $usage"
-    pass "traffic accounting uses inbound counters without user double-counting"
+    pass "traffic accounting counts only the XHTTP and WebSocket VLESS inbounds"
 }
+
+test_stats_api_calls_do_not_mark_tunnel_active() (
+    reset_runtime_paths
+    local calls="$TMP_ROOT/stats-query.calls"
+    xray_running() { return 0; }
+    sudo() {
+        printf '%s\n' "${*: -2}" >> "$calls"
+        # Retain the local filter even when a core or adapter returns extra rows.
+        cat <<'JSON'
+{
+  "stat": [
+    {
+      "name": "inbound>>>api>>>traffic>>>uplink",
+      "value": 427
+    },
+    {
+      "name": "inbound>>>api>>>traffic>>>downlink",
+      "value": 244
+    }
+  ]
+}
+JSON
+    }
+    save_xray_stats || fail "saving zero VLESS traffic failed"
+    [[ ! -e "$ACTIVE_TRAFFIC_STAMP_FILE" ]] || fail "API traffic marked the tunnel active"
+    [[ "$(get_data_usage)" == "0 0" ]] || fail "API traffic was counted as VPN traffic"
+    [[ "$(grep -Fxc -- '-pattern inbound>>>vless-' "$calls")" == 2 ]] ||
+        fail "stats queries did not restrict the reported inbounds"
+    pass "stats API control traffic is not treated as tunnel usage or liveness"
+)
+
+test_file_lock_fallback_times_out_and_recovers_stale_claims() (
+    reset_runtime_paths
+    local lock="$DATA_DIR/fallback-lock" rc=0
+    command() {
+        [[ "${1:-}" == -v && "${2:-}" == flock ]] && return 1
+        builtin command "$@"
+    }
+    mkdir "${lock}.d"
+    touch "${lock}.d/unrelated"
+    run_with_deadline 4 with_file_lock "$lock" 1 touch "$lock.body" || rc=$?
+    [[ "$rc" == 1 && ! -e "$lock.body" && -f "${lock}.d/unrelated" ]] ||
+        fail "nonempty fallback lock did not return within its own deadline: $rc"
+    rm -- "${lock}.d/unrelated"
+    mkdir "${lock}.d/owner.999999999.stale"
+    with_file_lock "$lock" 0 touch "$lock.body" || fail "fallback could not reap a dead owner"
+    [[ -e "$lock.body" && ! -e "${lock}.d" ]] || fail "fallback did not clean up its own claim"
+    pass "non-flock path respects its deadline and reclaims a dead owner without deleting unrelated files"
+)
+
+test_file_lock_fallback_serializes_competing_writers() (
+    reset_runtime_paths
+    local lock="$DATA_DIR/fallback-race" guard="$DATA_DIR/writer" i child
+    local -a children=()
+    command() {
+        [[ "${1:-}" == -v && "${2:-}" == flock ]] && return 1
+        builtin command "$@"
+    }
+    write_locked() {
+        mkdir "$guard" 2>/dev/null || return 1
+        sleep 0.05
+        rmdir "$guard"
+    }
+    mkdir -p "${lock}.d/owner.999999999.stale"
+    for (( i=0; i<6; i++ )); do
+        with_file_lock "$lock" 12 write_locked &
+        children+=("$!")
+    done
+    for child in "${children[@]}"; do
+        wait "$child" || fail "non-flock writers entered together or failed to obtain the lock"
+    done
+    [[ ! -e "$guard" && ! -e "${lock}.d" ]] || fail "fallback owners left a lock behind"
+    pass "competing non-flock writers recover stale claims and remain serialized"
+)
+
+test_supervisor_exports_retains_last_valid_routes_during_failed_scan() (
+    reset_runtime_paths
+    local matches_uuid=true cache_ok=false refresh_count=0
+    route_health_cache_exportable() { [[ "$cache_ok" == true ]]; }
+    config_export_artifacts_match_current_uuid() { [[ "$matches_uuid" == true ]]; }
+    refresh_config_exports_if_changed() { refresh_count=$((refresh_count + 1)); }
+    run_with_deadline() { shift; "$@"; }
+    refresh_supervisor_exports
+    [[ "$refresh_count" == 0 ]] || fail "unavailable route cache overwrote valid exports"
+    grep -Fq 'reason=supervisor_route_cache_unavailable' "$LOG_FILE" || fail "missing export retention log"
+    matches_uuid=false
+    refresh_supervisor_exports
+    [[ "$refresh_count" == 1 ]] || fail "old UUID prevented export repair"
+    cache_ok=true
+    matches_uuid=true
+    refresh_supervisor_exports
+    [[ "$refresh_count" == 2 ]] || fail "fresh route cache did not refresh exports"
+    pass "supervisor preserves valid fallback links without leaving stale-UUID exports in place"
+)
+
+test_supervisor_repair_precedes_optional_mobile_update() (
+    reset_runtime_paths
+    local calls="$TMP_ROOT/mobile-update-order" test_tick=0
+    CODESPACE_NAME=fixture-workspace
+    printf 'fixture/G2rayXCodeLeafy\n' > "$DATA_DIR/mobile-update-origin"
+    touch "$CONFIG_FILE"
+    supervisor_mobile_checkout_enabled() { return 0; }
+    sleep() { :; }
+    force_public_runtime_ports() { :; }
+    latency_focus_enabled() { return 0; }
+    route_health_cache_fresh() { return 0; }
+    rotate_log_file() { :; }
+    refresh_degraded_routes_if_requested() { :; }
+    save_session_uptime() { :; }
+    active_tunnel_recent() { return 1; }
+    write_background_supervisor_heartbeat() { echo heartbeat >> "$calls"; }
+    background_supervisor_token_current() { (( ++test_tick == 1 )); }
+    run_with_deadline() {
+        case "$2" in
+            save_xray_stats) echo stats >> "$calls" ;;
+            self_heal_once) echo repair >> "$calls" ;;
+            run_mobile_checkout)
+                echo "update:$1" >> "$calls"
+                printf 'checkout=%040d\n' 1
+                return 124
+                ;;
+            *) echo "unexpected:$2" >> "$calls" ;;
+        esac
+    }
+    ( _background_tasks )
+    [[ "$(tail -n 4 "$calls")" == $'heartbeat\nstats\nrepair\nupdate:30' ]] ||
+        fail "optional mobile work ran before liveness, used no deadline, or used failed output"
+    pass "supervisor checks liveness before optional bounded mobile update work"
+)
 
 test_save_xray_stats_marks_active_traffic_when_counters_increase() {
     reset_runtime_paths
@@ -5605,6 +5745,10 @@ test_supervisor_reconnect_defers_long_route_verification
 test_route_repair_preserves_active_sessions_for_all_callers
 test_interactive_attach_defers_slow_route_settling
 test_lock_claim_publishes_owner_atomically
+test_file_lock_fallback_times_out_and_recovers_stale_claims
+test_file_lock_fallback_serializes_competing_writers
+test_supervisor_exports_retains_last_valid_routes_during_failed_scan
+test_supervisor_repair_precedes_optional_mobile_update
 test_xray_launch_uses_append_and_checks_log_preflight
 test_dns_discovery_skips_retired_json_service
 test_port_visibility_is_throttled
@@ -5637,6 +5781,7 @@ test_route_candidate_stats_track_average_and_success_rate
 test_route_candidate_stats_reset_expired_target_history
 test_route_candidate_stats_prune_expired_non_target_rows
 test_xray_stats_use_inbound_counters_only
+test_stats_api_calls_do_not_mark_tunnel_active
 test_save_xray_stats_marks_active_traffic_when_counters_increase
 test_atomic_write_handles_mktemp_failure
 test_route_health_records_source_reason_and_recent_average

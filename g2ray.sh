@@ -890,36 +890,57 @@ kill_process_tree_hard() {
 # flock is present in the Codespaces image. Minimal images use a bounded
 # mkdir lock instead of running shared-state writers concurrently.
 with_file_lock() {
-    local lock_file="${1:-}" timeout_sec="${2:-5}" lock_dir owner recheck start now self_pid="${BASHPID:-$$}"
+    local lock_file="${1:-}" timeout_sec="${2:-5}"
     shift 2 || return 1
     [[ -n "$lock_file" ]] || return 1
-    [[ "$timeout_sec" =~ ^[0-9]+$ ]] || timeout_sec=5
+    [[ "$timeout_sec" =~ ^(0|[1-9][0-9]*)$ ]] || timeout_sec=5
     if command -v flock >/dev/null 2>&1; then
         (
             flock -w "$timeout_sec" 9 || return 1
             "$@"
         ) 9>"$lock_file"
-    else
-        lock_dir="${lock_file}.d"
-        start=$(date +%s 2>/dev/null || printf '0')
-        while ! _try_claim_lock_dir "$lock_dir"; do
-            owner=$(cat "$lock_dir/pid" 2>/dev/null || true)
-            if [[ -z "$owner" || ! "$owner" =~ ^[0-9]+$ ]] || ! kill -0 "$owner" 2>/dev/null; then
-                recheck=$(cat "$lock_dir/pid" 2>/dev/null || true)
-                if [[ "$recheck" == "$owner" ]]; then
-                    rm -f "$lock_dir/pid" 2>/dev/null || true
-                    rmdir "$lock_dir" 2>/dev/null || true
+    else (
+        local lock_dir="${lock_file}.d" owner pid stage marker acquired=false start=$SECONDS
+        stage=$(mktemp -d "${lock_dir}.claim.XXXXXX") || return 1
+        marker="owner.${BASHPID:-$$}.${stage##*.}"
+        trap 'if [[ "$acquired" == true ]]; then
+                  rmdir -- "$lock_dir/$marker" 2>/dev/null && rmdir -- "$lock_dir" 2>/dev/null || true
+              else
+                  rmdir -- "$stage/$marker" "$stage" 2>/dev/null || true
+              fi' EXIT
+        mkdir -- "$stage/$marker" || return 1
+        while true; do
+            [[ ! -L "$lock_dir" && ( ! -e "$lock_dir" || -d "$lock_dir" ) ]] || return 1
+            if [[ -d "$lock_dir" ]]; then
+                # Reaping a dead owner's unique marker cannot delete a later
+                # claim, even when two waiters observed the same stale owner.
+                for owner in "$lock_dir"/owner.*.*; do
+                    [[ -d "$owner" && ! -L "$owner" ]] || continue
+                    pid="${owner##*/owner.}"
+                    pid="${pid%%.*}"
+                    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+                    kill -0 "$pid" 2>/dev/null || rmdir -- "$owner" 2>/dev/null || true
+                done
+                # Earlier versions used a PID file. Do not remove a live claim.
+                if [[ -f "$lock_dir/pid" && ! -L "$lock_dir/pid" ]]; then
+                    pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
+                    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+                        [[ "$(cat "$lock_dir/pid" 2>/dev/null)" != "$pid" ]] ||
+                            rm -f -- "$lock_dir/pid" 2>/dev/null || true
+                    fi
                 fi
-                continue
+                rmdir -- "$lock_dir" 2>/dev/null || true
             fi
-            now=$(date +%s 2>/dev/null || printf '0')
-            (( now - start >= timeout_sec )) && return 1
+            if [[ ! -e "$lock_dir" && ! -L "$lock_dir" ]] &&
+                mv -T -n -- "$stage" "$lock_dir" 2>/dev/null && [[ ! -d "$stage" ]]; then
+                acquired=true
+                break
+            fi
+            (( SECONDS - start >= timeout_sec )) && return 1
             sleep 0.1
         done
-        (
-            trap 'rm -f "$lock_dir/pid" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true' EXIT
-            "$@"
-        )
+        "$@"
+    )
     fi
 }
 
@@ -3079,8 +3100,9 @@ xray_stats_inbound_totals() {
                     break
                 }
             }
-            if (name ~ /inbound/ && name ~ /downlink/) down += n
-            if (name ~ /inbound/ && name ~ /uplink/) up += n
+            if (name ~ /"inbound>>>vless-(in|ws)>>>traffic>>>downlink"/) down += n
+            if (name ~ /"inbound>>>vless-(in|ws)>>>traffic>>>uplink"/) up += n
+            name = ""
             next
         }
         END { printf "%.0f %.0f\n", down + 0, up + 0 }
@@ -3090,7 +3112,7 @@ xray_stats_inbound_totals() {
 _save_xray_stats_impl() {
     xray_running || return 0
     local stats sd su bd bu svd svu dd du
-    stats=$(sudo timeout 3 "$XRAY_BIN" api statsquery -server=127.0.0.1:10085 2>/dev/null) || return 0
+    stats=$(sudo timeout 3 "$XRAY_BIN" api statsquery -server=127.0.0.1:10085 -pattern 'inbound>>>vless-' 2>/dev/null) || return 0
     [[ -z "$stats" ]] && return 0
     read -r sd su < <(printf '%s\n' "$stats" | xray_stats_inbound_totals)
     sd=${sd:-0}; su=${su:-0}
@@ -3120,7 +3142,7 @@ get_data_usage() {
     svd=$(jq -r '.down//0' "$SAVED_BYTES_FILE" 2>/dev/null || echo 0)
     svu=$(jq -r '.up//0'   "$SAVED_BYTES_FILE" 2>/dev/null || echo 0)
     if xray_running; then
-        stats=$(sudo timeout 3 "$XRAY_BIN" api statsquery -server=127.0.0.1:10085 2>/dev/null) || true
+        stats=$(sudo timeout 3 "$XRAY_BIN" api statsquery -server=127.0.0.1:10085 -pattern 'inbound>>>vless-' 2>/dev/null) || true
         if [[ -n "$stats" ]]; then
             read -r fd fu < <(printf '%s\n' "$stats" | xray_stats_inbound_totals)
             bd=$(jq -r '.down//0' "$SESSION_BYTES_FILE" 2>/dev/null || echo 0)
@@ -3303,7 +3325,7 @@ _stop_xray_impl() {
             fi
         done
     fi
-    rm -f "$XRAY_PID_FILE" 2>/dev/null || true
+    rm -f "$XRAY_PID_FILE" "$ACTIVE_TRAFFIC_STAMP_FILE" 2>/dev/null || true
     ((${#owned_pids[@]})) && sleep 0.2
     return 0
 }
@@ -3760,9 +3782,21 @@ publish_mobile_checkout_receipt() {
     fi
 }
 
+refresh_supervisor_exports() {
+    if route_health_cache_exportable || ! config_export_artifacts_match_current_uuid; then
+        run_with_deadline "$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports_if_changed
+    else
+        log_event WARN "config_exports retained_previous reason=supervisor_route_cache_unavailable"
+    fi
+}
+
+supervisor_mobile_checkout_enabled() {
+    [[ "$G2RAY_CODESPACES_HOST" == 1 && -f "$DATA_DIR/mobile-update-origin" && -r "$BASE_DIR/scripts/mobile-update.sh" ]]
+}
+
 _background_tasks() {
     set +e
-    local tick=0 health_tick=0 export_tick=0 route_tick=0 version_tick=0
+    local health_tick=0 export_tick=0 route_tick=0 version_tick=0
     local mobile_update mobile_repo mobile_sha mobile_identity mobile_receipt mobile_now receipt_retry_at=0
     write_background_supervisor_heartbeat \
         || log_event ERROR "background heartbeat_write_failed phase=startup"
@@ -3773,11 +3807,7 @@ _background_tasks() {
         refresh_degraded_routes_if_requested >/dev/null 2>&1 || true
         if ! latency_focus_enabled || ! route_health_cache_fresh; then
             run_with_deadline "$G2RAY_SUPERVISOR_ROUTE_REFRESH_TIMEOUT_SEC" refresh_route_candidate_health >/dev/null 2>&1 || true
-            if route_health_cache_exportable || ! config_export_artifacts_match_current_uuid; then
-                run_with_deadline "$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports_if_changed >/dev/null 2>&1 || true
-            else
-                log_event WARN "config_exports retained_previous reason=startup_route_cache_unavailable"
-            fi
+            refresh_supervisor_exports >/dev/null 2>&1 || true
         fi
         if ! latency_focus_enabled; then
             run_with_deadline "$G2RAY_SUPERVISOR_HEALTH_TIMEOUT_SEC" health_probe >/dev/null 2>&1 || true
@@ -3789,9 +3819,29 @@ _background_tasks() {
             log_event WARN "background supervisor_superseded pid=$$"
             exit 0
         fi
-        if [[ "$G2RAY_CODESPACES_HOST" == 1 && -f "$DATA_DIR/mobile-update-origin" && -r "$BASE_DIR/scripts/mobile-update.sh" ]]; then
-            mobile_update=$(run_mobile_checkout pull 2>/dev/null)
-            if [[ "$mobile_update" =~ ^(updated|checkout)=([0-9a-f]{40})$ &&
+        write_background_supervisor_heartbeat \
+            || log_event ERROR "background heartbeat_write_failed phase=loop"
+        rotate_log_file "$LOG_FILE"
+        rotate_log_file "$LOG_DIR/xray.log"
+        rotate_log_file "$LOG_DIR/xray-error.log"
+        rotate_log_file "$ROUTE_SETTLE_LOG_FILE"
+        if [[ "$PORT_DOMAIN" == unknown-codespace* ]]; then
+            local n; n=$(_detect_codespace_name 2>/dev/null || true)
+            if [[ -n "$n" && "$n" != "unknown-codespace" ]]; then
+                CODESPACE_NAME="$n"
+                refresh_port_domains
+            fi
+        fi
+        if [[ -f "$CONFIG_FILE" ]]; then
+            run_with_deadline "$G2RAY_SUPERVISOR_STATS_TIMEOUT_SEC" save_xray_stats >/dev/null 2>&1 || true
+            run_with_deadline "$G2RAY_SUPERVISOR_SELF_HEAL_TIMEOUT_SEC" self_heal_once >/dev/null 2>&1 || true
+            refresh_degraded_routes_if_requested >/dev/null 2>&1 || true
+            save_session_uptime >/dev/null 2>&1 || true
+        fi
+        # GitHub control-plane latency must not defer this tick's tunnel repair.
+        if supervisor_mobile_checkout_enabled; then
+            if mobile_update=$(run_with_deadline 30 run_mobile_checkout pull 2>/dev/null) &&
+                [[ "$mobile_update" =~ ^(updated|checkout)=([0-9a-f]{40})$ &&
                 "$CODESPACE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,127}$ && "$CODESPACE_NAME" != unknown-codespace ]]; then
                 mobile_sha="${mobile_update#*=}"
                 if [[ "$mobile_update" == updated=* ]]; then
@@ -3813,43 +3863,26 @@ _background_tasks() {
             fi
         fi
         (( ++version_tick >= G2RAY_SUPERVISOR_VERSION_CHECK_TICKS )) && { version_tick=0; supervisor_reexec_if_stale || true; }
-        write_background_supervisor_heartbeat \
-            || log_event ERROR "background heartbeat_write_failed phase=loop"
-        rotate_log_file "$LOG_FILE"
-        rotate_log_file "$LOG_DIR/xray.log"
-        rotate_log_file "$LOG_DIR/xray-error.log"
-        rotate_log_file "$ROUTE_SETTLE_LOG_FILE"
-        if [[ "$PORT_DOMAIN" == unknown-codespace* ]]; then
-            local n; n=$(_detect_codespace_name 2>/dev/null || true)
-            if [[ -n "$n" && "$n" != "unknown-codespace" ]]; then
-                CODESPACE_NAME="$n"
-                refresh_port_domains
-            fi
-        fi
         [[ -f "$CONFIG_FILE" ]] || continue
-        run_with_deadline "$G2RAY_SUPERVISOR_STATS_TIMEOUT_SEC" save_xray_stats >/dev/null 2>&1 || true
-        run_with_deadline "$G2RAY_SUPERVISOR_SELF_HEAL_TIMEOUT_SEC" self_heal_once >/dev/null 2>&1 || true
-        refresh_degraded_routes_if_requested >/dev/null 2>&1 || true
-        save_session_uptime >/dev/null 2>&1 || true
         if active_tunnel_recent; then
             (( ++health_tick >= 15 )) && { run_with_deadline "$G2RAY_SUPERVISOR_HEALTH_TIMEOUT_SEC" health_probe >/dev/null 2>&1; health_tick=0; }
             (( ++route_tick >= G2RAY_ACTIVE_ROUTE_REFRESH_TICKS )) && { run_with_deadline "$G2RAY_SUPERVISOR_ROUTE_REFRESH_TIMEOUT_SEC" refresh_route_candidate_health >/dev/null 2>&1 || true; route_tick=0; }
-            (( ++export_tick >= G2RAY_ACTIVE_EXPORT_REFRESH_TICKS )) && { run_with_deadline "$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports_if_changed >/dev/null 2>&1 || true; export_tick=0; }
+            (( ++export_tick >= G2RAY_ACTIVE_EXPORT_REFRESH_TICKS )) && { refresh_supervisor_exports >/dev/null 2>&1 || true; export_tick=0; }
             continue
         fi
         if latency_focus_enabled; then
             (( ++health_tick >= 15 )) && { run_with_deadline "$G2RAY_SUPERVISOR_HEALTH_TIMEOUT_SEC" health_probe >/dev/null 2>&1; health_tick=0; }
             (( ++route_tick >= G2RAY_LATENCY_FOCUS_ROUTE_REFRESH_TICKS )) && { run_with_deadline "$G2RAY_SUPERVISOR_ROUTE_REFRESH_TIMEOUT_SEC" refresh_route_candidate_health >/dev/null 2>&1 || true; route_tick=0; }
-            (( ++export_tick >= G2RAY_LATENCY_FOCUS_EXPORT_REFRESH_TICKS )) && { run_with_deadline "$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports_if_changed >/dev/null 2>&1 || true; export_tick=0; }
+            (( ++export_tick >= G2RAY_LATENCY_FOCUS_EXPORT_REFRESH_TICKS )) && { refresh_supervisor_exports >/dev/null 2>&1 || true; export_tick=0; }
             continue
         fi
         (( ++health_tick >= 5 )) && { run_with_deadline "$G2RAY_SUPERVISOR_HEALTH_TIMEOUT_SEC" health_probe >/dev/null 2>&1; health_tick=0; }
         if low_overhead_enabled; then
             (( ++route_tick >= 15 )) && { run_with_deadline "$G2RAY_SUPERVISOR_ROUTE_REFRESH_TIMEOUT_SEC" refresh_route_candidate_health >/dev/null 2>&1 || true; route_tick=0; }
-            (( ++export_tick >= 15 )) && { run_with_deadline "$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports_if_changed >/dev/null 2>&1 || true; export_tick=0; }
+            (( ++export_tick >= 15 )) && { refresh_supervisor_exports >/dev/null 2>&1 || true; export_tick=0; }
         else
             (( ++route_tick >= 5 )) && { run_with_deadline "$G2RAY_SUPERVISOR_ROUTE_REFRESH_TIMEOUT_SEC" refresh_route_candidate_health >/dev/null 2>&1 || true; route_tick=0; }
-            (( ++export_tick >= 5 )) && { run_with_deadline "$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports_if_changed >/dev/null 2>&1 || true; export_tick=0; }
+            (( ++export_tick >= 5 )) && { refresh_supervisor_exports >/dev/null 2>&1 || true; export_tick=0; }
         fi
     done
 }

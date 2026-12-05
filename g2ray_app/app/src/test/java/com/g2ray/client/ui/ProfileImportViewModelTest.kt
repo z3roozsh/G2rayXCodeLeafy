@@ -8,6 +8,7 @@ import com.g2ray.client.model.AppConnectionState
 import com.g2ray.client.model.RouteState
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
+import com.g2ray.client.vpn.RoutingPolicy
 import com.g2ray.client.vpn.VpnEnginePreferences
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -105,6 +106,28 @@ class ProfileImportViewModelTest {
         val result = import(viewModel, account.id, uri("other"), allowUnidentified = true)
         assertTrue(result.isFailure)
         assertTrue(repository.profiles.value.isEmpty())
+    }
+
+    @Test
+    fun mixedValidAndInvalidBatchFailsAtomicallyWithoutImportingValidProfiles() = withImporter { viewModel, repository ->
+        val account = repository.addAccount("Target", "", "space")
+        val valid = uri("space")
+        val invalid = valid.replace(":443?", ":65536?")
+        val result = import(viewModel, account.id, "$valid\n$invalid")
+        assertTrue(result.isFailure)
+        assertTrue(repository.profiles.value.isEmpty())
+    }
+
+    @Test
+    fun saveRoutingPolicyExcludingSelfReturnsFailureCallbackInsteadOfThrowing() = withImporter { viewModel, _ ->
+        val packageName = RuntimeEnvironment.getApplication().packageName
+        var callbackResult: Result<Unit>? = null
+        viewModel.saveRoutingPolicy(RoutingPolicy(excludedPackages = setOf(packageName))) { result ->
+            callbackResult = result
+        }
+        assertNotNull(callbackResult)
+        assertTrue(callbackResult!!.isFailure)
+        assertTrue(callbackResult!!.exceptionOrNull() is IllegalArgumentException)
     }
 
     private fun uri(name: String) =

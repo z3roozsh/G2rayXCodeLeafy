@@ -13,6 +13,7 @@ import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.data.EncryptedPrefsStore
 import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.parser.VlessUriParser
 import java.io.IOException
 import java.net.InetAddress
@@ -36,6 +37,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
@@ -386,6 +388,60 @@ class VpnCaptureLifecycleTest {
                 assertEquals(TunnelState.Disconnected, VpnStateRepository.state.value.tunnelState)
                 assertFalse(field(service, "desiredConnected") as Boolean)
             } finally { release.complete(Unit); pipe.forEach { runCatching { it.close() } } }
+        }
+    }
+
+    @Test fun startQueuedBehindCleanupPromotesTheServiceImmediately() = runTest {
+        withService { service ->
+            val cleanup = Job()
+            setField(service, "cleanupJob", cleanup)
+            try {
+                val shadow = shadowOf(service)
+                assertNull(shadow.lastForegroundNotification)
+                assertEquals(Service.START_STICKY,
+                    service.onStartCommand(Intent(G2RayVpnService.ACTION_START), 0, 1))
+                assertNotNull(shadow.lastForegroundNotification)
+                assertEquals(true, field(service, "pendingStartAfterCleanup"))
+                assertNull(field(service, "startJob"))
+            } finally {
+                cleanup.cancel()
+                setField(service, "cleanupJob", null)
+            }
+        }
+    }
+
+    @Test fun cleanupInvalidatesAnIdleWakeWindowWithTheOldTunnel() = runTest {
+        withService { service ->
+            val timer = field(service, "codespaceIdleWakeTimer") as CodespaceIdleWakeTimer
+            val lastUsedMs = 1_767_225_600_000L
+            timer.observe(
+                IdleWakeTarget(1, "account", "fixture"),
+                GitHubCodespaceResponse("fixture", "Available", false, "2026-01-01T00:00:00Z", 89),
+                lastUsedMs + 89 * 60_000L,
+                5_000L
+            )
+            assertTrue(timer.isNear(5_000))
+            service.onStartCommand(Intent(G2RayVpnService.ACTION_STOP), 0, 1)
+            assertFalse(timer.isNear(5_000))
+            finishCleanup(service)
+        }
+    }
+
+    @Test fun explicitStopDemotesABoundServiceAndNextStartPromotesItAgain() = runTest {
+        withService { service ->
+            val shadow = shadowOf(service)
+            refuseInterface = true
+            service.onStartCommand(Intent(G2RayVpnService.ACTION_START), 0, 1)
+            assertNotNull(shadow.lastForegroundNotification)
+            assertEquals(true, field(service, "foregroundStarted"))
+            service.onStartCommand(Intent(G2RayVpnService.ACTION_STOP), 0, 2)
+            finishCleanup(service)
+            assertTrue(shadow.isForegroundStopped)
+            assertEquals(false, field(service, "foregroundStarted"))
+            service.onStartCommand(Intent(G2RayVpnService.ACTION_START), 0, 3)
+            assertEquals(true, field(service, "foregroundStarted"))
+            assertNotNull(shadow.lastForegroundNotification)
+            finishCleanup(service)
         }
     }
 

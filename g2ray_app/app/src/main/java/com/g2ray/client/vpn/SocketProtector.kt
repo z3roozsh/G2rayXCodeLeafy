@@ -8,6 +8,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.Socket
+import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
@@ -158,14 +159,16 @@ object SocketProtector {
     }
 
     internal fun isNumericAddress(address: String): Boolean {
-        if (address.contains(':')) {
-            return true
+        if (':' in address) {
+            val literal = address.removeSurrounding("[", "]")
+            val host = "[$literal]"
+            return runCatching { URI("http://$host/").host == host }.getOrDefault(false)
         }
         val parts = address.split('.')
         return parts.size == 4 && parts.all { part ->
                 part.isNotEmpty() &&
                 part.length <= 3 &&
-                part.all(Char::isDigit) &&
+                part.all { it in '0'..'9' } &&
                 (part.toIntOrNull() ?: -1) in 0..255
         }
     }

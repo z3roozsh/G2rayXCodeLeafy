@@ -126,6 +126,8 @@ test_control_plane_optimizations_are_present() {
         || fail 'background exports are not cache-gated by unchanged inputs'
     grep_fixed 'run_with_deadline "$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports_if_changed' "$SCRIPT" \
         || fail 'background supervisor still regenerates exports without an unchanged-input guard'
+    grep_fixed 'if route_health_cache_exportable || ! config_export_artifacts_match_current_uuid; then' "$SCRIPT" \
+        || fail 'background supervisor can replace valid exports after losing its route cache'
     grep_fixed 'active_tunnel_recent()' "$SCRIPT" \
         || fail 'script has no active-traffic detector for suppressing heavy background work'
     grep_fixed 'if active_tunnel_recent; then' "$SCRIPT" \
@@ -183,7 +185,7 @@ test_latency_focus_keeps_slow_route_export_refresh() {
     awk '
         /if latency_focus_enabled; then/ { in_branch=1; saw_route=0; saw_export=0; next }
         in_branch && /run_with_deadline "\$G2RAY_SUPERVISOR_ROUTE_REFRESH_TIMEOUT_SEC" refresh_route_candidate_health/ { saw_route=1 }
-        in_branch && /run_with_deadline "\$G2RAY_SUPERVISOR_EXPORT_TIMEOUT_SEC" refresh_config_exports/ { saw_export=1 }
+        in_branch && /G2RAY_LATENCY_FOCUS_EXPORT_REFRESH_TICKS/ && /refresh_supervisor_exports/ { saw_export=1 }
         in_branch && /continue/ {
             if (saw_route && saw_export) found=1
             in_branch=0

@@ -1,5 +1,3 @@
-import java.security.MessageDigest
-import java.util.Properties
 import org.gradle.api.tasks.testing.Test
 import com.g2ray.gradle.VerifyHevBundleTask
 import com.g2ray.gradle.VerifyLibXrayBuildContractTask
@@ -41,82 +39,27 @@ val releaseRepository = providers.fileContents(rootProject.layout.projectDirecto
 check(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,38}/G2rayXCodeLeafy").matches(releaseRepository)) {
     "Invalid mobile release repository"
 }
-val buildRevision = if (projectRoot.resolve(".git").exists()) {
-    val revision = providers.exec {
+fun checkoutGitOutput(vararg arguments: String): String? = runCatching {
+    val git = providers.exec {
         workingDir(projectRoot)
-        commandLine("git", "rev-parse", "--verify", "HEAD")
+        commandLine(listOf("git") + arguments)
         isIgnoreExitValue = true
-    }.standardOutput.asText.get().trim().takeIf { Regex("[0-9a-f]{40}").matches(it) }
-    val modified = providers.exec {
-        workingDir(projectRoot)
-        commandLine("git", "status", "--porcelain", "--", "g2ray_app")
-    }.standardOutput.asText.get().isNotBlank()
-    revision?.let { if (modified) "$it-local" else it }.orEmpty()
+    }
+    if (git.result.get().exitValue == 0) git.standardOutput.asText.get().trim() else null
+}.getOrNull()
+
+val buildRevision = if (projectRoot.resolve(".git").exists()) {
+    val revision = checkoutGitOutput("rev-parse", "--verify", "HEAD")
+        ?.takeIf { Regex("[0-9a-f]{40}").matches(it) }
+    revision?.let {
+        val changes = checkoutGitOutput("status", "--porcelain", "--", "g2ray_app", "mobile-release-repo.txt")
+        when {
+            changes == null -> ""
+            changes.isNotEmpty() -> "$it-local"
+            else -> it
+        }
+    }.orEmpty()
 } else ""
-
-fun sha256(file: File): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    file.inputStream().buffered().use { input ->
-        val buffer = ByteArray(1024 * 1024)
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            digest.update(buffer, 0, read)
-        }
-    }
-    return digest.digest().joinToString("") { "%02X".format(it) }
-}
-
-fun verifyLibXrayBundle() {
-    if (!libXrayAar.isFile) return
-    check(libXrayPropertiesFile.isFile) {
-        "app/libs/libXray.aar requires app/libs/libXray.properties"
-    }
-
-    val metadata = Properties().apply { libXrayPropertiesFile.inputStream().use(::load) }
-    val expectedHash = metadata.getProperty("libxray.sha256")?.trim()?.uppercase()
-    check(!expectedHash.isNullOrBlank()) { "libXray metadata is missing libxray.sha256" }
-    check(sha256(libXrayAar) == expectedHash) {
-        "app/libs/libXray.aar does not match the pinned SHA-256; rebuild it with scripts/build-libxray-aar.ps1"
-    }
-    check(metadata.getProperty("libxray.ref") == "80263da83e96b2972455b0a94b13ee1a10e51391") {
-        "libXray metadata has an unapproved libXray source revision"
-    }
-    check(metadata.getProperty("libxray.go") == "go1.26.10") {
-        "libXray metadata has an unapproved Go toolchain revision"
-    }
-    check(metadata.getProperty("libxray.xray.ref") == "5ca6f4b7d4dc20a881d4330e498892697627ec0c") {
-        "libXray metadata has an unapproved Xray source revision"
-    }
-    check(!metadata.getProperty("libxray.xray.ref").isNullOrBlank()) {
-        "libXray metadata is missing libxray.xray.ref"
-    }
-    val expectedObserverPatchHash = metadata.getProperty("libxray.xray.observer.patch.sha256")?.trim()?.uppercase()
-    check(!expectedObserverPatchHash.isNullOrBlank()) {
-        "libXray metadata is missing libxray.xray.observer.patch.sha256"
-    }
-    check(sha256(libXrayObserverPatch) == expectedObserverPatchHash) {
-        "The bundled libXray AAR was not built with the current Xray observer patch"
-    }
-    val expectedMeasurePatchHash = metadata.getProperty("libxray.measure.patch.sha256")?.trim()?.uppercase()
-    check(!expectedMeasurePatchHash.isNullOrBlank()) {
-        "libXray metadata is missing libxray.measure.patch.sha256"
-    }
-    check(sha256(libXrayMeasurePatch) == expectedMeasurePatchHash) {
-        "The bundled libXray AAR was not built with the current measurement-status patch"
-    }
-    mapOf("libxray.xray.xhttp.patch.sha256" to libXrayXhttpPatch,
-        "libxray.xray.xhttp.close.patch.sha256" to libXrayXhttpClosePatch,
-        "libxray.xray.websocket.patch.sha256" to libXrayWebSocketPatch,
-        "libxray.xray.vless.cancel.patch.sha256" to libXrayVlessCancelPatch,
-        "libxray.xray.xhttp.lifecycle.patch.sha256" to libXrayXhttpLifecyclePatch).forEach { (key, patch) ->
-        check(sha256(patch) == metadata.getProperty(key)?.trim()?.uppercase()) {
-            "The bundled libXray AAR does not attest the current $key; rebuild the native bundle"
-        }
-    }
-}
-
-verifyLibXrayBundle()
 
 android {
   namespace = "com.g2ray.client"
@@ -137,8 +80,8 @@ android {
     applicationId = "com.g2ray.client"
     minSdk = 24
     targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
         buildConfigField("String", "PROJECT_SOURCE_REVISION", "\"$buildRevision\"")
         buildConfigField("String", "PROJECT_RELEASE_REPOSITORY", "\"$releaseRepository\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -247,6 +190,12 @@ val verifyBundledCore = tasks.register<VerifyLibXrayBundleTask>("verifyBundledCo
     vlessCancelPatch.set(libXrayVlessCancelPatch)
     xhttpLifecyclePatch.set(libXrayXhttpLifecyclePatch)
     required.set(true)
+}
+
+// Source-only CI may run unit tests without the AAR. If a library is present,
+// verify it before compiling, and always require it when packaging an APK/AAB.
+if (libXrayAar.isFile) {
+    tasks.named("preBuild").configure { dependsOn(verifyBundledCore) }
 }
 
 val verifyHevBundle = tasks.register<VerifyHevBundleTask>("verifyHevBundle") {

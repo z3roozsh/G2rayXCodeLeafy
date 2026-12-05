@@ -206,7 +206,10 @@ class G2RayViewModel internal constructor(
             onResult(Result.failure(IllegalStateException("Disconnect VPN and wait for route tests before changing bypass rules.")))
             return
         }
-        require(policy.excludedPackages.none { it == getApplication<Application>().packageName }) { "The VPN app cannot exclude itself" }
+        if (getApplication<Application>().packageName in policy.excludedPackages) {
+            onResult(Result.failure(IllegalArgumentException("The VPN app cannot exclude itself")))
+            return
+        }
         launchConfigurationMutation("save routing", { vpnEnginePreferences.setRoutingPolicy(policy) }) { result ->
             result.onSuccess { _routingPolicy.value = policy; _statusMessage.value = "Routing saved for the next connection." }
             onResult(result)
@@ -1554,10 +1557,10 @@ class G2RayViewModel internal constructor(
                 val results = VlessUriParser.parseAllProfiles(input)
                 require(results.isNotEmpty()) { "No valid vless:// profiles found in input" }
 
-                val successes = results.mapNotNull { it.getOrNull() }
-                if (successes.isEmpty()) {
-                    throw results.firstNotNullOfOrNull { it.exceptionOrNull() }
-                        ?: IllegalArgumentException("Failed to parse profile")
+                val successes = results.mapIndexed { index, result ->
+                    result.getOrElse { error ->
+                        throw IllegalArgumentException("Config ${index + 1}: ${error.message}", error)
+                    }
                 }
 
                 val expectedCodespace = repository.accounts.value

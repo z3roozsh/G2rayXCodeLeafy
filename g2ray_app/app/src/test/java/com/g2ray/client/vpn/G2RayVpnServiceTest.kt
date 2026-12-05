@@ -418,8 +418,15 @@ class G2RayVpnServiceTest {
     fun tunnelEndpointResolverRecognizesOnlyValidNumericAddresses() {
         assertTrue(SocketProtector.isNumericAddress("20.125.70.28"))
         assertTrue(SocketProtector.isNumericAddress("2001:db8::1"))
+        assertTrue(SocketProtector.isNumericAddress("[2001:db8::1]"))
+        assertTrue(SocketProtector.isNumericAddress("::ffff:192.0.2.1"))
         assertFalse(SocketProtector.isNumericAddress("999.125.70.28"))
         assertFalse(SocketProtector.isNumericAddress("codespace-443.app.github.dev"))
+        assertFalse(SocketProtector.isNumericAddress("codespace.example:443"))
+        assertFalse(SocketProtector.isNumericAddress("192.0.2.1:443"))
+        assertFalse(SocketProtector.isNumericAddress("[2001:db8::1]:443"))
+        assertFalse(SocketProtector.isNumericAddress("2001:db8:::1"))
+        assertFalse(SocketProtector.isNumericAddress("\u0661.2.3.4"))
     }
 
     @Test

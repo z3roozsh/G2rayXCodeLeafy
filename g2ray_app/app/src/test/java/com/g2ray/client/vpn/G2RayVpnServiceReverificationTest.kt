@@ -187,6 +187,32 @@ class G2RayVpnServiceReverificationTest {
     }
 
     @Test
+    fun confirmedFailureOnAReplacementNetworkExpeditesAStillRunningCoreRetry() = runTest {
+        exerciseFailedReplacementWithPendingRetry(null, expectedStops = 1)
+    }
+
+    @Test
+    fun confirmedHandoffFailureDoesNotCutShortRetryAfter() = runTest {
+        exerciseFailedReplacementWithPendingRetry(60_000L, expectedStops = 0)
+    }
+
+    private suspend fun TestScope.exerciseFailedReplacementWithPendingRetry(retryAfterMs: Long?, expectedStops: Int) {
+        val probe = CountingProbe().apply { onProbe = { RunningRouteResult(false, "Fixture route failed") } }
+        withConnectedService(probe) { service, bridge ->
+            setField(service, "desiredConnected", true)
+            schedulePersistentReconnect(service, retryAfterMs)
+            runCurrent()
+            applyNetwork(service, ShadowNetwork.newInstance(101))
+            tick(2_500L)
+            assertEquals(1, probe.calls)
+            assertEquals("Do not restart until the replacement route fails confirmation", 0, bridge.stops)
+            tick(1_500L)
+            assertTrue(probe.calls >= 2)
+            assertEquals(expectedStops, bridge.stops)
+        }
+    }
+
+    @Test
     fun promptFailureFromAnObsoleteNetworkDoesNotConfirmOrRestartTheTunnel() = runTest {
         val probe = CountingProbe()
         withConnectedService(probe) { service, bridge ->

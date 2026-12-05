@@ -406,6 +406,70 @@ class VlessUriParserTest {
         assertFalse(VlessUriParser.isUsablePublicIpv4("not-an-ip"))
     }
 
+    @Test
+    fun parseAllProfiles_preservesBalancedTrailingJsonAndFragmentParens() {
+        val extraUri = "vless://00000000-0000-0000-0000-000000000000@example.com:443" +
+            "?encryption=none&security=tls&sni=example.com&type=xhttp&host=example.com" +
+            "&path=%2F&mode=packet-up&alpn=h2&extra={\"xmux\":{\"maxConnections\":3}}"
+        val fmUri = "vless://11111111-1111-1111-1111-111111111111@example.com:443" +
+            "?encryption=none&security=tls&sni=example.com&type=xhttp&host=example.com" +
+            "&path=%2F&mode=packet-up&alpn=h2&fm={\"tcp\":[]}"
+        val parensUri = "vless://22222222-2222-2222-2222-222222222222@example.com:443" +
+            "?encryption=none&security=tls&sni=example.com&type=ws&host=example.com&path=%2F#Node(US)"
+        val input = "($extraUri),\n\"$fmUri\";\n($parensUri)."
+
+        val results = VlessUriParser.parseAllProfiles(input)
+
+        assertEquals(3, results.size)
+        assertTrue(results.all { it.isSuccess })
+        assertEquals("{\"xmux\":{\"maxConnections\":3}}", results[0].getOrThrow().xhttpExtraJson)
+        assertEquals("{\"tcp\":[]}", results[1].getOrThrow().finalMaskJson)
+        assertEquals("Node(US)", results[2].getOrThrow().name)
+    }
+
+    @Test
+    fun standaloneDisplayNameAndJsonStringDelimitersSurviveImport() {
+        val uri = xhttpUri("{}").substringBefore("&extra=")
+        assertEquals("Node (US)", VlessUriParser.parseAllProfiles("$uri#Node (US)").single().getOrThrow().name)
+        val extra = """{"label":"a } character"}"""
+        assertEquals(extra, VlessUriParser.parseFirstProfile("$uri&extra=$extra").getOrThrow().xhttpExtraJson)
+        assertEquals("Node(US)", VlessUriParser.parseFirstProfile("See ($uri#Node(US)).").getOrThrow().name)
+    }
+
+    @Test
+    fun parsesJsonAndProseListsWithoutAttachingWrappingQuotes() {
+        val uri = xhttpUri("{}").substringBefore("&extra=")
+        val array = org.json.JSONArray().put("$uri#Name With Spaces").put(uri)
+        assertEquals("Name With Spaces", VlessUriParser.parseAllProfiles(array.toString()).first().getOrThrow().name)
+        assertTrue(VlessUriParser.parseAllProfiles(array.toString()).all { it.isSuccess })
+
+        val wrapped = """Profiles: ["$uri#First", "$uri#Second"]"""
+        assertEquals(listOf("First", "Second"), VlessUriParser.parseAllProfiles(wrapped).map { it.getOrThrow().name })
+    }
+
+    @Test
+    fun parse_canonicalizesFinalMaskJsonWhitespace() {
+        val mask = " { \"tcp\" : [ ] } "
+        val uri = "vless://00000000-0000-0000-0000-000000000000@example.com:443" +
+            "?encryption=none&security=tls&sni=example.com&type=xhttp&host=example.com" +
+            "&path=%2F&mode=packet-up&alpn=h2&fm=${Uri.encode(mask)}"
+
+        val profile = VlessUriParser.parse(uri).getOrThrow()
+
+        assertEquals("{\"tcp\":[]}", profile.finalMaskJson)
+    }
+
+    @Test
+    fun parse_normalizesXhttpModeCaseAndWhitespace() {
+        val uri = "vless://00000000-0000-0000-0000-000000000000@example.com:443" +
+            "?encryption=none&security=tls&sni=example.com&type=xhttp&host=example.com" +
+            "&path=%2F&mode=%20Packet-Up%20&alpn=h2#mixed-mode"
+
+        val profile = VlessUriParser.parse(uri).getOrThrow()
+
+        assertEquals("packet-up", profile.mode)
+    }
+
     private fun xhttpUri(extra: String): String {
         return "vless://00000000-0000-0000-0000-000000000000@example.com:443" +
             "?encryption=none&security=tls&sni=example.com&type=xhttp&host=example.com" +

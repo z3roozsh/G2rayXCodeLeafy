@@ -83,7 +83,9 @@ class VpnEnginePreferences internal constructor(
             validateRoutingPolicy(RoutingPolicy(
                 bypassIranianDomains,
                 readRoutingStrings(domains, 100),
-                readRoutingStrings(packages, 200).toSet()
+                readRoutingStrings(packages, 200).toSet(),
+                customRulesEnabled = readBoolean("vpn_custom_routing_enabled"),
+                customRules = store.getString("vpn_custom_routing_rules", null)?.let(RoutingRules::parse).orEmpty()
             ))
         }.getOrDefault(RoutingPolicy())
     }
@@ -93,7 +95,9 @@ class VpnEnginePreferences internal constructor(
         store.putStrings(mapOf(
             "vpn_bypass_ir" to validated.bypassIranianDomains.toString(),
             "vpn_bypass_domains" to JSONArray(validated.bypassDomains).toString(),
-            "vpn_excluded_packages" to JSONArray(validated.excludedPackages.sorted()).toString()
+            "vpn_excluded_packages" to JSONArray(validated.excludedPackages.sorted()).toString(),
+            "vpn_custom_routing_enabled" to validated.customRulesEnabled.toString(),
+            "vpn_custom_routing_rules" to RoutingRules.format(validated.customRules)
         ))
     }
 
@@ -102,7 +106,11 @@ class VpnEnginePreferences internal constructor(
         require(policy.excludedPackages.size <= 200 && policy.excludedPackages.all {
             it.length <= 255 && it.matches(Regex("[a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+"))
         }) { "Invalid app selection" }
-        return policy.copy(bypassDomains = domains)
+        return policy.copy(
+            bypassDomains = domains,
+            customRules = if (policy.customRules.isEmpty()) emptyList() else
+                RoutingRules.parse(RoutingRules.format(policy.customRules))
+        )
     }
 
     private fun readRoutingStrings(text: String?, limit: Int): List<String> {

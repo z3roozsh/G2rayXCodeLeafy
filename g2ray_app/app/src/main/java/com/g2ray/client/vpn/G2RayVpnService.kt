@@ -166,8 +166,11 @@ class G2RayVpnService : VpnService() {
     private var reconnectRetryJob: Job? = null
     @Volatile
     private var desiredConnected = false
+    private var foregroundStarted = false
     private var routeReverifyJob: Job? = null
     private var networkHandoffJob: Job? = null
+    @Volatile
+    private var failedHandoffGeneration: Long? = null
     private var networkMonitorRetryJob: Job? = null
     @Volatile
     private var routeRecoveryInProgress = false
@@ -1282,6 +1285,13 @@ class G2RayVpnService : VpnService() {
 
     private fun startTunnel(intent: Intent?) {
         if (destroyed) return
+        val alreadyForeground = foregroundStarted
+        if (!alreadyForeground) {
+            // Deliver foreground promotion even when a pending cleanup queues this start.
+            createNotificationChannel()
+            startForegroundCompat(buildNotification("Starting VPN"))
+            foregroundStarted = true
+        }
         if (shouldQueueStartRequest(cleanupJob?.isActive == true)) {
             pendingStartAfterCleanup = true
             pendingStartIntent = intent?.let(::Intent)
@@ -1304,8 +1314,7 @@ class G2RayVpnService : VpnService() {
         val requestedMode = intent?.getStringExtra(EXTRA_VPN_ENGINE_MODE)
             ?.let(VpnEngineMode::fromStorage)
 
-        createNotificationChannel()
-        startForegroundCompat(buildNotification("Starting VPN"))
+        if (alreadyForeground) updateNotification("Starting VPN")
         publishState(TunnelState.Starting, "Starting full-device VPN and verifying its route...")
         val lifecycleToken = lifecycleGuard.begin()
         activeLifecycleToken = lifecycleToken
@@ -1585,7 +1594,11 @@ class G2RayVpnService : VpnService() {
             return
         }
 
-        activeLifecycleToken = lifecycleGuard.invalidate()
+        synchronized(this) {
+            activeLifecycleToken = lifecycleGuard.invalidate()
+            codespaceIdleWakeTimer.clear()
+            failedHandoffGeneration = null
+        }
         startJob?.cancel()
         startJob = null
         trafficJob?.cancel()
@@ -1671,6 +1684,12 @@ class G2RayVpnService : VpnService() {
                     if (restartAfterCleanup) {
                         startTunnel(restartIntent)
                     } else if (shouldStopService) {
+                        // A bound VPN service can outlive stopSelf(). Release
+                        // foreground ownership so the next start promotes it.
+                        if (foregroundStarted) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            foregroundStarted = false
+                        }
                         stopSelf()
                     }
                 }
@@ -2101,6 +2120,7 @@ class G2RayVpnService : VpnService() {
             return false
         }
         speedSampler = null
+        failedHandoffGeneration = null
         reconnectRetryJob?.cancel()
         reconnectRetryJob = null
         publishState(TunnelState.Connected, message, tunnelVerified = true)
@@ -2234,12 +2254,13 @@ class G2RayVpnService : VpnService() {
             )
         }
         val runtimeProfile = runtimeProfiles.first()
+        val datDir = RoutingGeoData.prepare(this, routingPolicy)
         SocketProtector.clearDialerFailure()
         val coreStartedAt = SystemClock.elapsedRealtime()
         core.start(
             profile = runtimeProfile,
             tunFd = tun.fd,
-            datDir = filesDir.absolutePath,
+            datDir = datDir,
             protectSocket = SocketProtector::protectAndBindDialer,
             protectListenerSocket = SocketProtector::protect,
             engine = engine,
@@ -2551,10 +2572,12 @@ class G2RayVpnService : VpnService() {
             }
             keyId?.let { runCatching { accountRepository.updateApiKeyLastUsed(it) } }
             val target = idleWakeTarget(profile, lifecycleToken, wake)
-            if (target != null && outcome.githubResponse != null) {
-                codespaceIdleWakeTimer.observe(
-                    target, outcome.githubResponse, System.currentTimeMillis(), SystemClock.elapsedRealtime()
-                )
+            synchronized(this) {
+                if (target != null && outcome.githubResponse != null && isTunnelCurrent(lifecycleToken, tun)) {
+                    codespaceIdleWakeTimer.observe(
+                        target, outcome.githubResponse, System.currentTimeMillis(), SystemClock.elapsedRealtime()
+                    )
+                }
             }
         }
         return outcome
@@ -3080,20 +3103,34 @@ class G2RayVpnService : VpnService() {
             while (isActive && desiredConnected && isTunnelCurrent(token, tun)) {
                 val backoff = reconnectBackoffMs(attempt)
                 val retryDelay = reconnectDelayMs(attempt, retryWaitMs)
-                attempt = (attempt + 1).coerceAtMost(4)
+                var failedHandoffRetry: Long? = null
                 markTunnelUnverified("$retryReason Retrying automatically in ${(retryDelay + 999L) / 1000L}s...")
                 awaitWakeRetryDelay(
                     retryDelay + Random.nextLong(0L, backoff / 5L + 1L), SystemClock::elapsedRealtime,
                     minimumDelayMs = retryWaitMs?.coerceIn(0L, MAX_WAKE_RETRY_DELAY_MS) ?: 0L,
                     shouldRetryEarly = {
-                        !waitingForUnderlyingNetwork &&
-                            underlyingNetworkGeneration.get() != retryNetworkGeneration &&
-                            core.state.value in setOf(TunnelCoreState.Error, TunnelCoreState.Disconnected)
+                        val generation = underlyingNetworkGeneration.get()
+                        when {
+                            !routeNetworkIsCurrent(generation) || generation == retryNetworkGeneration -> false
+                            core.state.value in setOf(TunnelCoreState.Error, TunnelCoreState.Disconnected) -> true
+                            failedHandoffGeneration == generation -> {
+                                failedHandoffRetry = generation
+                                true
+                            }
+                            else -> false
+                        }
                     }
                 )
                 if (!desiredConnected || !isTunnelCurrent(token, tun)) break
                 lifecycleOperationMutex.withLock {
                     if (!desiredConnected || !isTunnelCurrent(token, tun)) return@launch
+                    if (failedHandoffRetry?.let { !routeNetworkIsCurrent(it) } == true) {
+                        // The early retry was based on a failed path that has since changed.
+                        // Retry-After has elapsed; let the new handoff verify before repairing.
+                        retryWaitMs = null
+                        return@withLock
+                    }
+                    attempt = (attempt + 1).coerceAtMost(4)
                     val profile = activeProfile
                     if (profile == null) {
                         withContext(Dispatchers.Main) {
@@ -3508,6 +3545,9 @@ class G2RayVpnService : VpnService() {
                         } else {
                             synchronized(this@G2RayVpnService) {
                                 if (handoffIsCurrent()) {
+                                    if (reconnectRetryJob?.isActive == true) {
+                                        failedHandoffGeneration = handoffNetworkGeneration
+                                    }
                                     scheduleRouteRecovery(
                                         route.error ?: "Tunnel route failed after network handoff",
                                         failureScope = route.failureScope
@@ -3698,6 +3738,7 @@ class G2RayVpnService : VpnService() {
 
     override fun onDestroy() {
         destroyed = true
+        foregroundStarted = false
         pendingStartAfterCleanup = false
         pendingStartIntent = null
         if (canPublishServiceState()) {

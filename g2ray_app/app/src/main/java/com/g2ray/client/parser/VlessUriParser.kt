@@ -60,24 +60,46 @@ object VlessUriParser {
         input: String,
         maxCandidates: Int = MAX_PROFILE_CANDIDATES
     ): List<String> {
-        val found = Regex("(?i)vless://\\S+")
-            .findAll(input)
-            .take(maxCandidates)
-            .map { match ->
-                match.value.trim().trimEnd(',', ';', '.', ')', ']', '}', '"', '\'')
-            }
-            .filter { it.startsWith("vless://", ignoreCase = true) }
-            .toList()
-
-        if (found.isNotEmpty()) {
-            return found
+        val scheme = "vless://"
+        val token = Regex("(?i)vless://\\S+")
+        val firstLink = input.indexOf(scheme, ignoreCase = true)
+        val arrayStart = input.indexOf('[')
+        if (arrayStart >= 0 && (firstLink < 0 || arrayStart < firstLink)) {
+            val array = runCatching {
+                JsonReader.of(Buffer().writeUtf8(input.substring(arrayStart))).use { reader ->
+                    val entries = reader.readJsonValue() as? List<*> ?: error("Expected a list")
+                    require(reader.peek() == JsonReader.Token.END_DOCUMENT && entries.all { it is String })
+                    entries.take(maxCandidates).map { (it as String).trim() }
+                }
+            }.getOrNull()
+            if (array != null) return array
         }
-
-        return input.trim().lineSequence()
-            .map { it.trim() }
-            .filter { it.startsWith("vless://", ignoreCase = true) }
-            .take(maxCandidates)
-            .toList()
+        return input.lineSequence().flatMap { rawLine ->
+            val line = rawLine.trim()
+            if (line.startsWith(scheme, ignoreCase = true) &&
+                line.indexOf(scheme, scheme.length, ignoreCase = true) == -1) {
+                // Standalone links can contain a display name or raw JSON with spaces.
+                sequenceOf(line)
+            } else {
+                token.findAll(line).map { match ->
+                    var end = match.range.last + 1
+                    while (end > match.range.first && line[end - 1] in ",;.") end--
+                    var start = match.range.first
+                    while (start > 0 && line[start - 1] in "([{\"'<") start--
+                    for (i in start until match.range.first) {
+                        val close = when (line[i]) {
+                            '(' -> ')'
+                            '[' -> ']'
+                            '{' -> '}'
+                            '<' -> '>'
+                            else -> line[i]
+                        }
+                        if (end > match.range.first && line[end - 1] == close) end--
+                    }
+                    line.substring(match.range.first, end)
+                }
+            }
+        }.take(maxCandidates).toList()
     }
 
     fun parseFirstProfile(input: String): Result<G2RayProfile> {
@@ -150,9 +172,9 @@ object VlessUriParser {
             val path = parsed.getQueryParameter("path")
             require(!path.isNullOrBlank()) { "Missing path" }
             require(path.startsWith("/")) { "Path must start with /" }
-            val mode = parsed.getQueryParameter("mode")
+            val mode = parsed.getQueryParameter("mode")?.trim()?.lowercase()
             val extra = parsed.getQueryParameter("extra")
-            val finalMaskJson = parsed.getQueryParameter("fm")?.trim()?.takeIf { it.isNotEmpty() }
+            val rawFinalMask = parsed.getQueryParameter("fm")?.trim()?.takeIf { it.isNotEmpty() }
             val cipherSuites = parsed.getQueryParameter("cs")?.trim()?.takeIf { it.isNotEmpty() }
             val alpnParam = parsed.getQueryParameter("alpn") ?: ""
             val alpn = alpnParam
@@ -189,9 +211,9 @@ object VlessUriParser {
                 parseJsonObject(it, "Invalid XHTTP extra JSON object").toString()
             }
 
-            finalMaskJson?.let {
+            val finalMaskJson = rawFinalMask?.let {
                 require(it.length <= MAX_FINAL_MASK_CHARS) { "FinalMask JSON is too large" }
-                parseJsonObject(it, "Invalid FinalMask JSON")
+                parseJsonObject(it, "Invalid FinalMask JSON").toString()
             }
             cipherSuites?.let {
                 require(it.length <= MAX_CIPHER_SUITES_CHARS) { "Cipher suites value is too large" }

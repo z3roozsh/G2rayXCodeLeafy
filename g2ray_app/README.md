@@ -107,6 +107,39 @@ acceptance checklist](../IP_LEAK_PROTECTION_2026-10-16.md) for Android, Windows,
 WebRTC, IPv6, and failure-case checks. These checks have not yet been accepted on
 your phone with OS blocking enabled.
 
+### Custom routing rules
+
+With the VPN disconnected, open **Settings > Bypass routing > Import rules**.
+Paste an ordered JSON array, select **Preview**, review or toggle the entries,
+then select **Use rules**. Turn on **Use custom rules** and select **Save
+routing** to use them on the next connection. Previewing and editing do not
+activate rules. Existing apps' exclusions and simple bypasses are independent.
+
+```json
+[
+  {"domain":["*.example.ir","geosite:category-ir"],"outboundTag":"direct","remarks":"Regional sites"},
+  {"ip":["geoip:private","geoip:ir"],"outboundTag":"direct"},
+  {"domain":["geosite:category-ads-all"],"outboundTag":"block","enabled":false},
+  {"network":"udp","port":"443","outboundTag":"block"}
+]
+```
+
+Actions are `direct`, `proxy`, or `block`. Rules match in array order. The
+VPN's intercepted DNS and tunnel-verification requests stay on their built-in
+paths. First-match rules take precedence over the simple domain bypass and
+default transport rules; unrelated traffic still uses the VPN.
+`*.example.ir`, `**.example.ir`, and an escaped leading wildcard normalize
+to `domain:example.ir` (the apex and subdomains). `full:` matches one
+hostname; `keyword:` matches a substring. Unknown fields or selectors fail
+validation rather than broadening a rule. IP rules match address destinations;
+the app does not add routing-time DNS lookups to turn every domain into an IP.
+
+The available bundled lists are `geosite:private`, `geosite:category-ir`,
+`geosite:category-ads-all`, `geoip:private`, and `geoip:ir`. They work offline;
+see [routing data provenance](app/src/main/assets/g2ray-routing/NOTICE.txt).
+Direct traffic uses the phone's network and local public IP. Protocol matching
+depends on what Xray can identify; it cannot classify every encrypted flow.
+
 ### Direct GitHub wake
 
 Direct mode uses GitHub's authenticated Codespaces REST API from the phone. A

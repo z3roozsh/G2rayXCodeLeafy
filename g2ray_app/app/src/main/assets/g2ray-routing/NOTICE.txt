@@ -1,0 +1,23 @@
+Optional G2Ray routing data, 2026-12-05
+
+geosite.dat is a subset (PRIVATE, CATEGORY-IR, CATEGORY-ADS-ALL) of
+v2fly/domain-list-community dlc.dat, release 20261205032744 (MIT).
+https://github.com/v2fly/domain-list-community/releases/tag/20261205032744
+Upstream SHA-256: 8ea326363e981660d6cf90ea0d5554f1ed9f8fcfdbb3abee1085a8eaa910dc99
+
+geoip.dat is a subset (PRIVATE, IR) of v2fly/geoip, release 202612050636
+(CC BY-SA 4.0). It uses IP Geolocation data by DB-IP (https://db-ip.com/,
+CC BY 4.0). The subset is distributed under CC BY-SA 4.0.
+https://github.com/v2fly/geoip/releases/tag/202612050636
+Upstream SHA-256: abfb82e23d03573848fd58c2504813a95ad409abec6e2b234f287a69bae54579
+https://creativecommons.org/licenses/by/4.0/
+
+Only unused groups were removed; the selected entries were not changed.
+With these exact upstream assets, run this command from Xray-core
+5ca6f4b7d4dc20a881d4330e498892697627ec0c:
+
+  go run /absolute/path/to/g2ray_app/scripts/build-routing-geodata.go geoip.dat dlc.dat /absolute/path/to/g2ray_app/app/src/main/assets/g2ray-routing
+
+Output SHA-256:
+geoip.dat   81de4f35962979b6bf02b1dde4d2e82e0bbbf952d1bcb765a62131cee12bb650
+geosite.dat e730e6ed82aa5ada9d4defe1faa93448eeac4e543705df20714a5b251f281bd1

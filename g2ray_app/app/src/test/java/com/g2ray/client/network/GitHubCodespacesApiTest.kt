@@ -491,6 +491,22 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun matchingRunningStartResponseDoesNotAddAnotherPoll() = runTest {
+        val stopped = GitHubCodespaceResponse(name = "demo", state = "Shutdown")
+        val running = GitHubCodespaceResponse(name = "demo", state = "Running", pending_operation = false)
+        val api = FakeGitHubApi(
+            getResponses = ArrayDeque(listOf(Response.success(stopped), Response.success(running))),
+            startResponses = ArrayDeque(listOf(Response.success(running)))
+        )
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L }, sleep = {})
+            .ensureAvailable("demo", "token")
+
+        assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+        assertEquals(1, api.getCalls)
+        assertEquals(1, api.startCalls)
+    }
+
+    @Test
     fun shutdownCodespaceStartsOnceThenPollsUntilAvailable() = runTest {
         var elapsed = 0L
         val pollDelays = mutableListOf<Long>()

@@ -87,6 +87,8 @@ object XrayConfigBuilder {
         val root = JSONObject()
         val routeProfiles = compatibleRouteProfiles(profile, fallbackProfiles)
         val balancedRoutes = routeProfiles.size > 1
+        val customRules = routingPolicy.activeRules
+        val sniffForRouting = routingPolicy.hasDomainBypass || customRules.isNotEmpty()
 
         root.put("log", JSONObject().apply {
             put("loglevel", "warning")
@@ -118,7 +120,7 @@ object XrayConfigBuilder {
         }
         root.put("inbounds", JSONArray().apply {
             if (engine == ActiveVpnEngine.XrayNative) {
-                put(buildTunInbound(fakeDnsEnabled, ipv4Only, routingPolicy.hasDomainBypass))
+                put(buildTunInbound(fakeDnsEnabled, ipv4Only, sniffForRouting))
             }
             put(buildSocksInbound(
                 port = healthSocksPort,
@@ -126,7 +128,7 @@ object XrayConfigBuilder {
                 udp = engine == ActiveVpnEngine.Hev,
                 sniffTraffic = engine == ActiveVpnEngine.Hev,
                 fakeDnsEnabled = fakeDnsEnabled,
-                domainBypassEnabled = routingPolicy.hasDomainBypass
+                domainBypassEnabled = sniffForRouting
             ))
         })
 
@@ -142,8 +144,8 @@ object XrayConfigBuilder {
                     })
                 })
             }
-            // Direct egress exists only for explicitly opted-in domain bypass.
-            if (routingPolicy.hasDomainBypass) put(JSONObject().apply {
+            // There is no direct egress unless the user opted in to bypass.
+            if (routingPolicy.hasDomainBypass || customRules.any { it.action == RoutingAction.Direct }) put(JSONObject().apply {
                 put("tag", "bypass")
                 put("protocol", "freedom")
                 put("settings", JSONObject().put("domainStrategy", "UseIPv4"))
@@ -201,12 +203,12 @@ object XrayConfigBuilder {
                     put("inboundTag", JSONArray().put(DNS_INBOUND_TAG))
                     putProxyTarget(balancedRoutes)
                 })
-                if (routingPolicy.hasDomainBypass) {
-                    val verificationHosts = SocksRunningRouteProbe.HEALTH_URLS.map { it.toHttpUrl().host }
-                        .filter { host ->
+                if (sniffForRouting) {
+                    val verificationHosts = SocksRunningRouteProbe.HEALTH_URLS.map { it.toHttpUrl().host }.filter { host ->
+                        customRules.isNotEmpty() ||
                             routingPolicy.bypassDomains.any { host == it || host.endsWith(".$it") }
-                        }
-                    // A successful direct reply must not verify the VPN path.
+                    }
+                    // Custom and legacy routes cannot bypass or block proof of the proxy path.
                     if (verificationHosts.isNotEmpty()) put(JSONObject().apply {
                         put("type", "field")
                         put("inboundTag", dnsIngressTags)
@@ -215,6 +217,19 @@ object XrayConfigBuilder {
                         put("domain", JSONArray(verificationHosts.map { "full:$it" }))
                         putProxyTarget(balancedRoutes)
                     })
+                }
+                customRules.forEach { rule ->
+                    put(rule.matchFields().apply {
+                        put("type", "field")
+                        put("inboundTag", dnsIngressTags)
+                        when (rule.action) {
+                            RoutingAction.Direct -> put("outboundTag", "bypass")
+                            RoutingAction.Block -> put("outboundTag", "block")
+                            RoutingAction.Proxy -> putProxyTarget(balancedRoutes)
+                        }
+                    })
+                }
+                if (routingPolicy.hasDomainBypass) {
                     put(JSONObject().apply {
                         put("type", "field")
                         put("inboundTag", dnsIngressTags)

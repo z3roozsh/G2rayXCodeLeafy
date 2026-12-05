@@ -1,0 +1,42 @@
+package com.g2ray.client.vpn
+
+import android.content.Context
+import java.io.File
+import java.security.MessageDigest
+
+internal object RoutingGeoData {
+    private const val ASSET_DIR = "g2ray-routing"
+    private val geoip = Asset("geoip.dat", 44_274, "81de4f35962979b6bf02b1dde4d2e82e0bbbf952d1bcb765a62131cee12bb650")
+    private val geosite = Asset("geosite.dat", 37_555, "e730e6ed82aa5ada9d4defe1faa93448eeac4e543705df20714a5b251f281bd1")
+
+    private data class Asset(val name: String, val length: Int, val sha256: String)
+
+    fun prepare(context: Context, policy: RoutingPolicy): String {
+        val rules = policy.activeRules
+        val needed = buildList {
+            if (rules.any { rule -> rule.ip.any { it.startsWith("geoip:") } }) add(geoip)
+            if (rules.any { rule -> rule.domains.any { it.startsWith("geosite:") } }) add(geosite)
+        }
+        if (needed.isEmpty()) return context.filesDir.absolutePath
+
+        val dir = File(context.filesDir, "$ASSET_DIR-${geoip.sha256.take(8)}-${geosite.sha256.take(8)}")
+        check(dir.isDirectory || dir.mkdirs()) { "Cannot prepare the bundled routing data" }
+        for (asset in needed) install(context, asset, dir)
+        return dir.absolutePath
+    }
+
+    private fun install(context: Context, asset: Asset, dir: File) {
+        val target = File(dir, asset.name)
+        if (target.isFile && target.length() == asset.length.toLong()) return
+        val data = context.assets.open("$ASSET_DIR/${asset.name}").use { it.readBytes() }
+        val digest = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+        check(data.size == asset.length && digest == asset.sha256) { "Bundled ${asset.name} failed verification" }
+        val temp = File.createTempFile(asset.name, ".tmp", dir)
+        try {
+            temp.writeBytes(data)
+            check(temp.renameTo(target)) { "Could not install ${asset.name}" }
+        } finally {
+            temp.delete()
+        }
+    }
+}

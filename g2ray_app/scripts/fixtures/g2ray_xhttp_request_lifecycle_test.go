@@ -1,6 +1,7 @@
 package splithttp
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -284,4 +285,66 @@ func TestG2RayXHTTPCanceledPoolWaiterLeavesNextRequestUsable(t *testing.T) {
 	// The transport may discard an unneeded pending dial and create a new one;
 	// that is not a lost active stream. The next request must still complete.
 	if attempts.Load() > 2 || c.IsClosed() { t.Fatalf("pool ownership: attempts=%d closed=%v", attempts.Load(), c.IsClosed()) }
+}
+
+type g2rayReadNotifyConn struct {
+	net.Conn
+	closed  atomic.Bool
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *g2rayReadNotifyConn) Read(b []byte) (int, error) {
+	c.once.Do(func() { close(c.started) })
+	return c.Conn.Read(b)
+}
+
+func (c *g2rayReadNotifyConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestG2RayXHTTPH1PacketCancellationDoesNotPoisonPool(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer raw.Close()
+	defer peer.Close()
+	tracked := &g2rayReadNotifyConn{Conn: raw, started: make(chan struct{})}
+	pool := &sync.Pool{New: func() any {
+		return &H1Conn{
+			Conn:                   tracked,
+			RespBufReader:          bufio.NewReader(tracked),
+			UnreadedResponsesCount: 1,
+		}
+	}}
+	c := &DefaultDialerClient{
+		transportConfig: &Config{},
+		httpVersion:     "1.1",
+		uploadRawPool:   pool,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- c.PostPacket(ctx, "https://example.invalid/", "test", "0", nil)
+	}()
+	select {
+	case <-tracked.started:
+	case <-time.After(time.Second):
+		t.Fatal("HTTP/1.1 packet read did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("wrong cancellation error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("HTTP/1.1 packet upload ignored cancellation")
+	}
+	if !tracked.closed.Load() {
+		t.Fatal("canceled HTTP/1.1 upload connection was not closed")
+	}
+	if c.IsClosed() {
+		t.Fatal("canceled HTTP/1.1 packet poisoned the shared client")
+	}
 }

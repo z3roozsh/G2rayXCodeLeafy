@@ -25,7 +25,8 @@ git_origin() {
     if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && command -v gh >/dev/null; then
         config=(-c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential')
     fi
-    GH_PROMPT_DISABLED=1 timeout --kill-after=2 "$limit" git -C "$ROOT" "${config[@]}" "$@"
+    GH_PROMPT_DISABLED=1 timeout --kill-after=2 "$limit" git -C "$ROOT" \
+        -c core.hooksPath=/dev/null -c submodule.recurse=false "${config[@]}" "$@"
 }
 
 origin_repo() {
