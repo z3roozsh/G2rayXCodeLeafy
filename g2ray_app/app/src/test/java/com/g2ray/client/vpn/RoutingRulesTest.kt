@@ -3,18 +3,22 @@ package com.g2ray.client.vpn
 import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
 import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.parser.VlessUriParser
+import java.io.ByteArrayInputStream
 import java.io.File
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31])
 class RoutingRulesTest {
+    @get:Rule val temporary = TemporaryFolder()
+
     private val input = """
         [
           {"domain":["geosite:private"],"outboundTag":"direct","remarks":"Direct LAN domains","id":"from-other-app","locked":false},
@@ -76,7 +80,7 @@ class RoutingRulesTest {
     @Test fun customRulesStayBehindHealthAndDnsWithUnchangedDefaultsForBothEngines() {
         val profile = VlessUriParser.parse(
             "vless://00000000-0000-4000-8000-000000000001@primary.example:443?" +
-                "security=tls&type=ws&host=primary.example&sni=primary.example&path=%2Fws"
+                "encryption=none&security=tls&type=ws&host=primary.example&sni=primary.example&path=%2Fws"
         ).getOrThrow()
         val rules = RoutingRules.parse(input)
         for (engine in ActiveVpnEngine.entries) {
@@ -109,12 +113,17 @@ class RoutingRulesTest {
     }
 
     @Test fun packagedGeodataIsInstalledOnlyForEnabledGeoMatchers() {
-        val context = RuntimeEnvironment.getApplication()
+        val filesDir = temporary.newFolder()
+        val packaged = File("src/main/assets")
         val policy = RoutingPolicy(customRules = RoutingRules.parse(input))
-        assertEquals(context.filesDir.absolutePath, RoutingGeoData.prepare(context, policy))
-        val target = File(RoutingGeoData.prepare(context, policy.copy(customRulesEnabled = true)))
+        assertEquals(filesDir.absolutePath, RoutingGeoData.prepare(filesDir, policy) { error("Unused asset") })
+        val active = policy.copy(customRulesEnabled = true)
+        val target = File(RoutingGeoData.prepare(filesDir, active) { packaged.resolve(it).inputStream() })
         assertEquals(44_274L, target.resolve("geoip.dat").length())
         assertEquals(37_555L, target.resolve("geosite.dat").length())
-        assertEquals(target.absolutePath, RoutingGeoData.prepare(context, policy.copy(customRulesEnabled = true)))
+        assertEquals(target.absolutePath, RoutingGeoData.prepare(filesDir, active) { error("Already installed") })
+        assertThrows(IllegalStateException::class.java) {
+            RoutingGeoData.prepare(temporary.newFolder(), active) { ByteArrayInputStream(ByteArray(44_274)) }
+        }
     }
 }

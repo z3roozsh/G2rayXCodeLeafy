@@ -2,6 +2,7 @@ package com.g2ray.client.vpn
 
 import android.content.Context
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 
 internal object RoutingGeoData {
@@ -11,24 +12,27 @@ internal object RoutingGeoData {
 
     private data class Asset(val name: String, val length: Int, val sha256: String)
 
-    fun prepare(context: Context, policy: RoutingPolicy): String {
+    fun prepare(context: Context, policy: RoutingPolicy): String =
+        prepare(context.filesDir, policy) { context.assets.open(it) }
+
+    internal fun prepare(filesDir: File, policy: RoutingPolicy, openAsset: (String) -> InputStream): String {
         val rules = policy.activeRules
         val needed = buildList {
             if (rules.any { rule -> rule.ip.any { it.startsWith("geoip:") } }) add(geoip)
             if (rules.any { rule -> rule.domains.any { it.startsWith("geosite:") } }) add(geosite)
         }
-        if (needed.isEmpty()) return context.filesDir.absolutePath
+        if (needed.isEmpty()) return filesDir.absolutePath
 
-        val dir = File(context.filesDir, "$ASSET_DIR-${geoip.sha256.take(8)}-${geosite.sha256.take(8)}")
+        val dir = File(filesDir, "$ASSET_DIR-${geoip.sha256.take(8)}-${geosite.sha256.take(8)}")
         check(dir.isDirectory || dir.mkdirs()) { "Cannot prepare the bundled routing data" }
-        for (asset in needed) install(context, asset, dir)
+        for (asset in needed) install(asset, dir, openAsset)
         return dir.absolutePath
     }
 
-    private fun install(context: Context, asset: Asset, dir: File) {
+    private fun install(asset: Asset, dir: File, openAsset: (String) -> InputStream) {
         val target = File(dir, asset.name)
         if (target.isFile && target.length() == asset.length.toLong()) return
-        val data = context.assets.open("$ASSET_DIR/${asset.name}").use { it.readBytes() }
+        val data = openAsset("$ASSET_DIR/${asset.name}").use { it.readBytes() }
         val digest = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
         check(data.size == asset.length && digest == asset.sha256) { "Bundled ${asset.name} failed verification" }
         val temp = File.createTempFile(asset.name, ".tmp", dir)

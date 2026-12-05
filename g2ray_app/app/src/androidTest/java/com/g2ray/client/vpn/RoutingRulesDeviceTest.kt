@@ -29,7 +29,7 @@ class RoutingRulesDeviceTest {
         val loopback = InetAddress.getByName("127.0.0.1")
         val profile = VlessUriParser.parse(
             "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:1?" +
-                "type=ws&security=tls&host=fixture.invalid&sni=fixture.invalid&path=%2Fws"
+                "encryption=none&type=ws&security=tls&host=fixture.invalid&sni=fixture.invalid&path=%2Fws"
         ).getOrThrow()
         ServerSocket(0, 1, loopback).use { allowed ->
             ServerSocket(0, 1, loopback).use { blocked ->
