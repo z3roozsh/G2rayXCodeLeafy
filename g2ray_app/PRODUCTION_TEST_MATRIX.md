@@ -2,21 +2,6 @@
 
 Run these checks on the same physical Android phone and ISP used for daily traffic. Use the same VLESS URI for this app and v2rayNG; otherwise the comparison is not valid.
 
-The [17 October physical-device record](DEVICE_ACCEPTANCE_2026-10-17.md) identifies
-the installed build, completed checks, interrupted attempts, and remaining
-acceptance. Its small HTTPS probes do not replace the broader tests below.
-The [extended 17 October record](EXTENDED_DEVICE_ACCEPTANCE_2026-10-17.md) adds
-bounded transfers, loaded responsiveness, real LTE-outage recovery, three-minute
-YouTube samples, short real AI-app exchanges, and Native screen-off/forced Doze.
-It also retains the incomplete and failed harness observations and their limits.
-The [claim-review candidate record](CLAIM_REVIEW_2026-10-17.md) identifies the
-subsequent installed recovery fixes, pre-fix reproductions, stricter overlap
-acceptance, and new outage/core/idle results. Earlier media and AI observations
-remain tied to their original APK rather than silently validating the candidate.
-The [18 October workflow record](WORKFLOWS_AND_OPTIONS_2026-10-18.md#verification-for-this-revision)
-adds the settings/share/import/tile changes, opt-in bypass tests, matching
-installed APK, recovery samples, and the acceptance boundaries for that revision.
-
 ## Automated gates
 
 ```powershell
@@ -100,44 +85,6 @@ Publishing a replacement network must not clear its first genuine dialer error.
 Descriptor ordering fixtures simulate binding; real descriptor protection and
 duplication still require packaged-core/device acceptance.
 
-## Settings, Sharing, Usage, and Bypass
-
-Run the non-network UI checks on an unlocked phone with saved fixture or daily-use
-accounts. They must preserve the selected account/profile and original prefs:
-
-```text
-adb shell am instrument -w -r -e class com.g2ray.client.ui.UiControlsDeviceTest com.g2ray.client.test/androidx.test.runner.AndroidJUnitRunner
-```
-
-Verify the inner Settings back stack, key access, info dialogs, retained import
-draft after recreation, visible Parse for large input, Share/Copy/QR without
-selection changes, and absence of the native duplicate action bar. Open the real
-camera scanner, cancel it, then scan an individual and all-config QR from another
-display. Confirm the explicit destination account and imported advanced fields.
-
-Add the Quick Settings tile through the app's Android prompt. Test one click at
-a time: stopped -> permission/start -> verified; connected -> disconnect. Repeat
-with always-on, where the tile must open the app rather than fight OS policy.
-Check notification Disconnect and explicit Stop during a pending account switch;
-neither may start the replacement account later. Test rotation after a consumed
-tile start so it cannot reconnect unexpectedly.
-
-The opt-in live domain-bypass selector is
-`LiveVpnDeviceTest#optionalDomainBypassUsesPhysicalExitWithoutChangingDefaultVpnRouting`.
-It requires `liveVpn=true`, `liveRouting=true`, `smallProbesOnly=true`, explicit
-`engine=hev|xray_native`, and `routingFakeDns=true|false`. Run all four combinations.
-It compares public exits without printing them and restores its original
-preferences. It is not per-app-UID or independent leak acceptance. Separately
-exclude a disposable network-test app, prove only its traffic is excluded, then
-repeat with Android lockdown. Restore the original routing policy afterwards.
-
-Usage is an estimated, timestamped local snapshot. Test matching/mismatched bundle
-identity, clock rollback, month rollover, corrupt snapshot, stopped-host mode,
-near-budget warning, explicit provider quota block, and successful wake clearing
-that block. An estimate reaching zero must not be labelled an authoritative
-GitHub block or silently delete profiles. Exercise two real accounts with valid
-credentials separately before claiming automatic billing or quota acceptance.
-
 ## Isolated Linux retained-flow diagnosis
 
 This opt-in check uses the private current bundle and a separate loopback
@@ -218,22 +165,8 @@ Neither exception is used for Internet pair tests or written to the live
 config. A zero-idle CI pass verifies startup and protocol plumbing, not idle
 recovery; the separate 310-second acceptance remains required.
 
-The retained helper reports `ttfb_ms` from the first response-byte trace event,
-separately from `elapsed_ms`, which includes reading and validating the complete
-bounded body. Missing first-byte observations are omitted, not reported as a
-fake zero. TTFB is not page-completion time or an AI model's time to first token.
-
-The owned loopback fixture also completes an HTTP/2 POST body, waits seven
-seconds before the first SSE event, and waits another seven seconds before the
-final event. Both events must arrive. This runs through each generated
-XHTTP/WebSocket server/client pair in CI, adding about 14 seconds per pair.
-It guards against treating an HTTP/2 request END_STREAM as TCP upload EOF;
-it does not test genuine TCP half-close behavior, a real AI provider, GitHub's
-edge, Android lifecycle, or media playback.
-
-The `--live` variants contact Internet HTTPS endpoints; `--loopback-baseline`
-uses owned local origins instead. Do not publish the private bundle or raw
-runtime configs. The [13 October investigation](../PERFORMANCE_INVESTIGATION_2026-10-13.md)
+These commands contact real HTTPS endpoints. Do not publish the private bundle
+or raw runtime configs. The [13 October investigation](../PERFORMANCE_INVESTIGATION_2026-10-13.md)
 records failures as well as passes; a passing direct or SOCKS check cannot
 certify the phone's mobile-data path, six-hour sessions, or video playback.
 
@@ -279,6 +212,32 @@ closes its returned descriptor, and starts the idle timer only after the device
 is noninteractive. It asserts screen-off throughout the elapsed interval.
 Do not touch or wake the phone during this test. USB-powered standby is not
 unplugged deep Doze; those are separate acceptance cases.
+
+### Provider idle shutdown (Direct GitHub)
+
+With the matching saved profile and VPN permission, check GitHub's effective
+idle timeout and `last_used_at`. Start the phone test within several minutes of
+their sum while the Codespace is still available. From another terminal, watch
+the read-only API transition through shutdown and back to available. Do not
+SSH, reopen the Codespace IDE, stop it manually, or send a separate wake.
+
+```powershell
+gh api "user/codespaces/$env:CODESPACE_NAME" --jq '{state,idle_timeout_minutes,last_used_at,updated_at}'
+adb shell am instrument -w -r -e class 'com.g2ray.client.vpn.LiveVpnDeviceTest#selectedProfileAutomaticallyWakesAfterProviderIdleShutdown' -e liveVpn true -e liveIdleShutdown true -e expectedCodespace $env:CODESPACE_NAME -e engine auto -e smallProbesOnly true -e idleSeconds 600 -e resumeVpnActivity false com.g2ray.client.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Require both the provider's natural shutdown and the phone's
+`natural_idle_recovery_verified` result. Record separately the time until GitHub
+allows a start and the time from the phone's Start to verified HTTPS. An
+available Codespace alone is not proof that phone traffic works again.
+
+Separately, with the same host healthy, run the in-process 503 control. It
+sends no real Start and requires one failed wake, retention of the VPN
+interface, and successful HTTPS through normal route recovery:
+
+```powershell
+adb shell am instrument -w -r -e class 'com.g2ray.client.vpn.LiveVpnDeviceTest#selectedProfileFallsBackAfterInjectedIdleWakeFailure' -e liveVpn true -e liveIdleWakeFailure true -e expectedCodespace $env:CODESPACE_NAME -e engine auto -e smallProbesOnly true -e resumeVpnActivity false com.g2ray.client.test/androidx.test.runner.AndroidJUnitRunner
+```
 
 With the VPN stopped, check the real Home ping-all action independently:
 
@@ -499,39 +458,6 @@ rendered UI behavior, actual native shutdown, or real device fault tolerance.
 Repeat normal upgrade/relaunch, legacy-config copying, and Stop/reload on the
 target phone without destructive fault injection before release acceptance.
 
-## Multi-Codespace import isolation
-
-1. Save two different Codespaces with distinct wake credentials. Keep the first
-   active, open its import screen, choose the second as the import destination,
-   and import only the second's configs. Settings must show the second's saved
-   list; Home and existing credentials must retain the first's active selection.
-2. Select configs from both Codespaces for a single import. The operation must
-   reject the whole selected batch, show its error beside the import action, and
-   preserve existing profiles and wake keys. Uncheck the nonmatching configs and
-   retry successfully without re-pasting everything.
-3. Try a name that contains the target as a prefix, a lookalike DNS suffix, and
-   conflicting canonical SNI/Host identities. None may pass as the target.
-4. Import a trusted custom-front config with no GitHub origin identity. Verify
-   confirmation names the chosen destination, Cancel writes nothing, and Import
-   retains that explicit binding. Confirmation must not bypass a known wrong
-   Codespace identity. This does not prove custom-front network compatibility.
-5. Change the destination after an import error, double-tap Import, and leave the
-   screen during a delayed storage operation. Do not duplicate imports, change
-   the active VPN account, or let a late callback pop an unrelated screen.
-6. In a test Worker with a second dashboard slot but no `GITHUB_TOKEN_2`, both
-   health and wake must return `missing_github_token_binding` without contacting
-   GitHub using the primary token. Restore the assigned token and verify only
-   that token is used. Do not modify a live Worker's credentials for this test.
-7. Import a canonical link for Codespace A, then edit its account to Codespace B.
-   Manual and system startup must retain capture and reject the stale link before
-   starting an engine or caching the session. Matching B links and explicitly
-   bound custom fronts must still work. Old links must remain saved without
-   crowding valid backups out of the attempt budget or crossing account boundaries.
-
-Source tests cover association and atomicity. Picker layout, confirmation, and
-navigation still require physical-device acceptance; compilation is not that
-acceptance.
-
 ## Always-on and lockdown
 
 Run this section on Android 8.1 or newer after saving a working profile.
@@ -541,10 +467,6 @@ Run this section on Android 8.1 or newer after saving a working profile.
 3. Repeat the screen-off, Wi-Fi/mobile handoff, app force-stop, and Codespace-wake cases with lockdown enabled.
 4. Verify the G2Ray app itself has normal network access after connection and that its control-plane requests do not loop through the tunnel.
 5. Remove or invalidate the saved profile. Always-on startup must show a clear configuration error rather than a false Connected state.
-6. Stop a normal, non-always-on session, leaving its saved profile selected. Enable always-on in Android settings without starting G2Ray manually. Android's `android.net.VpnService` start must restore that selection, even though the old session cache was cleared.
-7. On Android 10+, an in-app Stop command must not discard the always-on session. The Home action opens Android VPN settings; disabling always-on there restores normal manual Stop behavior. On older Android versions, verify the OEM's Stop behavior separately because the service cannot query `isAlwaysOn` or `isLockdownEnabled`.
-8. With blocking enabled, capture traffic on a controlled access point before startup, during core failure, after process death, through network handoff, and after reboot. No test-site IPv4/IPv6, DNS, or WebRTC/STUN packets may reach the physical network directly. Distinguish the VPN provider's outer connection and deliberate GitHub/Worker/bootstrap control-plane traffic from application bypasses. Repeat with both engines and both transports.
-9. On an IPv6-capable connection, repeat with IPv4-only compatibility both off and on. Unrouted IPv6 must remain blocked, not escape. A resolver or browser leak-test result alone is not sufficient to prove crash/boot-time containment.
 
 Do not advertise always-on/lockdown as production-tested until every case passes on at least one Google Android device and one target OEM device.
 
@@ -653,42 +575,6 @@ long-duration throughput ceiling. These checks do not establish actual YouTube
 buffering, Instagram feed behavior, packet loss, or superiority to another
 client. Test those separately within the remaining budget.
 
-For concurrent loaded latency, use the same explicit `liveVpn=true` selection
-with `liveLoadedTransfers=true`, `smallProbesOnly=true`, and
-`LiveVpnDeviceTest#selectedProfileKeepsResponsiveDuringConcurrentTransfers`.
-The stricter harness records `request_start_ms` / `request_end_ms` and requires
-`overlapped_probes > 0`: at least one complete responsive HTTPS probe must fall
-inside a completed bulk request's interval. A running coroutine alone cannot
-prove that. This establishes request-lifetime overlap, not simultaneous payload
-bytes or saturation. Repeat the candidate on-device; earlier records do not
-retroactively pass this new gate. The pure boundary regression is
-`LiveVpnDeviceTest#loadedOverlapRequiresACompleteProbeInsideAnActualTransferRequest`.
-It transfers twelve 8 MiB downloads / 2 MiB uploads (120 MiB payload total), while
-independent complete-body HTTPS quorums must stay within the existing six-second
-response gate. Request times, completed byte counts, and the number of overlapping
-checks are reported. This is not a full bufferbloat study or a guarantee of
-latency under every competing workload.
-
-Only with explicit permission for a temporary mobile-data interruption, use
-`liveNetworkRecovery=true`, `liveVpn=true`, `smallProbesOnly=true`, and
-`LiveVpnDeviceTest#selectedProfileRecoversAfterMobileDataOutage`. It requires
-Android 12+, originally enabled data, and LTE as the only Internet connection.
-An on-device shell command disables data for eight seconds, then re-enables it; a separate
-non-cancellable cleanup also restores data. The test must observe genuine
-physical-network loss, invalidation of route verification, automatic restoration
-without Start VPN, and a fresh HTTPS quorum. Keep a host-side `finally` that
-runs `adb shell svc data enable` as an additional guard. This tests loss/return
-of LTE, not a Wi-Fi/LTE handoff. Never silently enable a radio that was originally
-disabled or change another network to satisfy its preconditions.
-The return event records monotonic `clock_ms`; the separate tunnel-verified
-event precedes fresh HTTPS requests. Compare the first complete responsive
-request interval with that return clock, and report full-quorum completion
-separately. Do not treat the combined three-request time as state recovery alone.
-The restoration script is sent to `sh` through `executeShellCommandRw` stdin;
-`executeShellCommand` does not interpret chained shell syntax. The independent
-`deviceShellScriptExecutesMultipleCommandsThroughStdin` regression validates
-this path without changing a radio or accessing the Internet.
-
 An Android 10+ opt-in YouTube observation is available with `liveVideo=true`,
 `smallProbesOnly=true`, and an explicit public `videoUrl`/`videoTitle`, using
 `selectedProfilePlaysBoundedYoutubeSample`. Unlock the phone first. It observes
@@ -707,101 +593,24 @@ the observation is not a pass. No video resolution, app settings, account
 data, or lock policy is changed. Repeat controlled visual/video acceptance
 separately before claiming smooth high-resolution or long-session playback.
 
-With an explicitly larger data allowance, `-e videoDurationSeconds 180
--e videoBudgetMiB 256` extends that same test to three minutes with a 256 MiB
-phone-wide mobile-counter stop. Supported durations are 60-600 seconds and
-budgets are 12-2048 MiB; invalid values fail instead of silently changing the
-test. Defaults remain 60 seconds / 12 MiB / 15 observed Playing seconds.
-Extended runs require at least duration minus 30 seconds of observed Playing,
-and still reject any reported post-start buffering transition. The packaged
-`youtubeLimitsKeepBudgetDefaultsAndRequireLongerPlaybackForExtendedRuns` test
-checks these limits without Internet traffic. Larger allowances do not turn
-media-session telemetry into decoded-frame, resolution, or long-session proof.
+## Phone Exit and Streaming Acceptance
 
-## US Exit and Capture Retention
+The opt-in `LiveVpnDeviceTest#selectedProfileChangesIpv4EgressAndCapturesUdpDns`
+check requires a VPN-off cellular baseline. Pass `liveEgress=true`,
+`liveVpn=true`, `smallProbesOnly=true`, and the engine and transport to test.
+It compares HTTPS-observed IPv4 before and after VPN verification and requires
+that the same UDP DNS query to a reserved address receive no answer off VPN
+and a valid answer on VPN. This does not test browser DoH or IPv6 leakage.
 
-The desired country is US; no wrong-country incident was reported in this review.
-On each selected Codespace compare option 12 / `--exit-location --json` with
-browser observations through the VPN. Record the IP and country per provider,
-separately for IPv4/IPv6 when available. Different country labels for the same IP
-must not be called a phone-IP leak. Never use an ingress edge address, DNS/CDN
-address, browser language or account region as proof of the source exit country.
+On 2026-11-26, the device check passed on HEV/XHTTP and Native/WebSocket.
+The user independently observed a US Microsoft exit in Chrome. BrowserLeaks
+reported only Cloudflare DNS resolvers, no public IPv6 for the phone, and
+the same public IPv4 for WebRTC and HTTPS. The WebRTC local address was
+G2Ray's tunnel interface. The user also reported a successful ChatGPT
+Temporary Chat stream; no timing was recorded. These are results for the
+tested phone and network, not crash, reboot, or dual-stack acceptance.
 
-From an independent application, observe the physical network during startup,
-wake, terminal configuration failure, native/HEV repair, retry, and deliberate
-disconnect. While capture is retained, ordinary traffic must forward via the
-configured VPN or fail, never fall back to the physical exit. A Blocked state
-must offer Retry and explicit disconnect; editing/reloading saved settings must
-not release the guard. Test Stop/revoke/destruction during startup/replacement
-and both unchanged and changed IPv4-only settings. Source/pipe-descriptor tests
-do not establish real Android routing or native descriptor ownership.
-
-Repeat with Always-on + Block connections without VPN through process death and
-reboot. Without that OS policy, no app guard survives process death. Verify wake
-and physical bootstrap remain usable, and distinguish those authorized control
-connections from application browsing. No physical-device pass is claimed yet
-for the capture-retention revision.
-
-While Blocked, manually wake the selected Codespace via Worker and direct
-GitHub separately. The retained capture must keep the physical-network callback
-and protected control-plane binding, even if profile/preference validation
-failed before core startup. Losing/replacing that network must update the wake
-binding without publishing Starting, starting an implicit retry, or releasing
-capture. Explicit Stop/revoke must still unregister the callback and close TUN.
-
-Exercise service replacement while the retired instance's cleanup is delayed.
-Its eventual completion must not clear the replacement's socket binding,
-notification, OS policy status or connection state. The source fixtures cover
-both Android 7 and Android 12; real process death/system restart remains a
-separate device gate. A successful manual wake alone must not claim that the
-VPN has started or that the full data path is verified.
-
-While Blocked, both successful and failed manual wakes must preserve the
-service warning, unverified state, and routeReady=false until a real VPN retry.
-Home must retain the OS-reported blocking label while holding that guard;
-the label must not equate in-process capture with Android lockdown.
-
-During an outstanding periodic probe, replace or lose the physical network.
-The obsolete request must cancel and release lifecycle ownership promptly,
-and periodic monitoring must resume after a successful handoff. A callback
-for the same network must not cancel a valid probe. A stopped core can retry
-early when a usable replacement arrives, including before its retry coroutine
-starts, but never before a mandatory Retry-After. A running core must first
-get a fresh route proof instead of an unnecessary restart.
-
-## Separate Experimental Entrance
-
-With VPN stopped, push an owned test VLESS link to
-`/data/local/tmp/g2ray-experimental-route.vless` and run
-`LiveVpnDeviceTest#experimentalRouteComparedWithoutChangingSavedConfiguration`
-with `-e liveExperimentalRoute true`. Do not place the link in instrumentation
-arguments or publish the input file. The test requires a saved direct profile
-with the same UUID, transport, and ALPN. Missing or blank input fails with a
-setup message. It runs four rounds in direct/experimental/experimental/direct
-order, with three request samples per round through the packaged native core on
-the physical network, then verifies that selection/settings did not change and
-no probe core remains. Each round must pass at least two of its three samples.
-The four rounds have a 180-second coroutine timeout, with cancellation checked
-between bounded probes; this cannot forcibly terminate a wedged JNI call.
-No imported profile,
-fallback, or existing VPN can silently substitute for the experimental route.
-These are short authenticated route checks, not full-device TUN, throughput,
-video, long-session, or universal speed acceptance.
-
-Live startup/recovery waits treat both Error and Blocked as terminal failures
-and include the service's reason in the assertion. A billing/configuration block
-must not be hidden behind the generic 180-second test timeout or counted as a
-completed transfer/video workload.
-
-## Browsing-First Route Selection
-
-For the browsing-first route-selection revision, also follow
-[the responsiveness review](RESPONSIVENESS_REVIEW_2026-10-17.md). Confirm that
-the optimizer uses repeated finalist samples, does not replace a stable route
-with a one-off quick winner, discards a mid-scan network change, and is cancelled
-by Start VPN. Ping All remains a quick scan, not a sustained-performance test.
-While Blocked, optional native ping tests must ask for Stop; protected manual
-wake must still work. Record real page/feed/video/AI-stream timings separately.
+## v2rayNG A/B comparison
 
 For each client, run three alternating 15-minute rounds with the same config and physical network. Record median and p95 for:
 

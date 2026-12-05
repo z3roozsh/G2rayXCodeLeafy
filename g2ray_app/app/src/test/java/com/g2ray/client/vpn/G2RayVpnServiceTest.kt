@@ -553,6 +553,16 @@ class G2RayVpnServiceTest {
     }
 
     @Test
+    fun lossNearIdleQuicklyRechecksDespiteTrafficButDoesNotSpeedUpHealthyProbes() {
+        assertEquals(5_000L, G2RayVpnService.routeHealthCheckDelayMs(
+            routeSuccess = false, trafficIsAdvancing = true, routeFailureCount = 1, idleRouteLoss = true
+        ))
+        assertEquals(30_000L, G2RayVpnService.routeHealthCheckDelayMs(
+            routeSuccess = true, trafficIsAdvancing = true, routeFailureCount = 0, idleRouteLoss = true
+        ))
+    }
+
+    @Test
     fun lifecycleGuardInvalidatesStaleStartOrRecoveryWork() {
         val guard = TunnelLifecycleGuard()
         val first = guard.begin()

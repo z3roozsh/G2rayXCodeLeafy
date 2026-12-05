@@ -1045,23 +1045,16 @@ class XrayCoreManager : TunnelCore {
         val stopResult = runCatching {
             bridge.stop()
         }.getOrElse { XrayCallResult(success = false, error = it.localizedMessage ?: it.javaClass.simpleName) }
-        if (!stopResult.success) {
-            healthSocksPort = null
-            _lastError.value = stopResult.error ?: "Xray did not accept the stop request"
-            _state.value = TunnelCoreState.Error
-            return
-        }
         healthSocksPort = null
-        val stopped: Boolean = withTimeoutOrNull<Boolean>(stopWaitTimeoutMs.coerceAtLeast(0L)) {
-            var coreStopped = false
-            while (!coreStopped) {
-                coreStopped = runCatching { !bridge.getState() }.getOrDefault(false)
-                if (!coreStopped) {
-                    delay(stopPollIntervalMs.coerceIn(10L, 250L))
-                }
-            }
-            coreStopped
-        } ?: false
+        // A failed stop reply does not prove the core is still running. Retain
+        // ownership unless the native state explicitly confirms it stopped.
+        fun coreStopped() = runCatching { !bridge.getState() }.getOrDefault(false)
+        val stopped = coreStopped() || withTimeoutOrNull(stopWaitTimeoutMs.coerceAtLeast(0L)) {
+            do {
+                delay(stopPollIntervalMs.coerceIn(10L, 250L))
+            } while (!coreStopped())
+            true
+        } == true
         if (stopped) {
             nativeLease?.close()
             nativeLease = null
@@ -1069,7 +1062,8 @@ class XrayCoreManager : TunnelCore {
             _lastError.value = null
             _state.value = TunnelCoreState.Disconnected
         } else {
-            _lastError.value = "Xray did not stop within the expected time"
+            _lastError.value = if (stopResult.success) "Xray did not stop within the expected time"
+            else stopResult.error ?: "Xray did not accept the stop request"
             _state.value = TunnelCoreState.Error
         }
     }

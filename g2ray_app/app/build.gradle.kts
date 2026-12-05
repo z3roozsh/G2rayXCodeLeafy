@@ -25,7 +25,6 @@ val libXrayVlessCancelPatch = rootProject.file("scripts/patches/xray-vless-cance
 val libXrayXhttpLifecyclePatch = rootProject.file("scripts/patches/xray-xhttp-lifecycle-5ca.patch")
 val hevMetadataFile = file("libs/hev.properties")
 val hevJniLibsDirectory = file("src/main/jniLibs")
-val releaseRequested = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
 val releaseKeystorePath = System.getenv("G2RAY_RELEASE_KEYSTORE")?.trim().orEmpty()
 val releaseStorePassword = System.getenv("G2RAY_RELEASE_STORE_PASSWORD")?.trim().orEmpty()
 val releaseKeyAlias = System.getenv("G2RAY_RELEASE_KEY_ALIAS")?.trim().orEmpty()
@@ -49,14 +48,9 @@ fun sha256(file: File): String {
     return digest.digest().joinToString("") { "%02X".format(it) }
 }
 
-fun verifyLibXrayBundle(required: Boolean) {
-    val aarExists = libXrayAar.isFile
-    val metadataExists = libXrayPropertiesFile.isFile
-    if (!aarExists) {
-        check(!required) { "This build requires app/libs/libXray.aar and its metadata" }
-        return
-    }
-    check(metadataExists) {
+fun verifyLibXrayBundle() {
+    if (!libXrayAar.isFile) return
+    check(libXrayPropertiesFile.isFile) {
         "app/libs/libXray.aar requires app/libs/libXray.properties"
     }
 
@@ -103,16 +97,7 @@ fun verifyLibXrayBundle(required: Boolean) {
     }
 }
 
-if (releaseRequested) {
-    verifyLibXrayBundle(required = true)
-    check(releaseSigningConfigured) {
-        "Release signing is not configured. Set G2RAY_RELEASE_KEYSTORE, " +
-            "G2RAY_RELEASE_STORE_PASSWORD, G2RAY_RELEASE_KEY_ALIAS, and " +
-            "G2RAY_RELEASE_KEY_PASSWORD before publishing an Android release."
-    }
-} else {
-    verifyLibXrayBundle(required = false)
-}
+verifyLibXrayBundle()
 
 android {
   namespace = "com.g2ray.client"
@@ -190,6 +175,7 @@ dependencies {
     testImplementation(libs.androidx.core)
     testImplementation(libs.robolectric)
     testImplementation(libs.kotlinx.coroutines.test)
+    androidTestImplementation(libs.minidns.core)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.runner)
     androidTestImplementation(libs.androidx.core)
@@ -281,8 +267,21 @@ tasks.named("check") {
     dependsOn(verifyLibXrayBuildContract, verifyHevBundle)
 }
 
+val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
+    group = "verification"
+    description = "Requires a configured signing key for Android release artifacts."
+    val signingConfigured = releaseSigningConfigured
+    doLast {
+        check(signingConfigured) {
+            "Release signing is not configured. Set G2RAY_RELEASE_KEYSTORE, " +
+                "G2RAY_RELEASE_STORE_PASSWORD, G2RAY_RELEASE_KEY_ALIAS, and " +
+                "G2RAY_RELEASE_KEY_PASSWORD before publishing an Android release."
+        }
+    }
+}
+
 tasks.matching {
     it.name in setOf("assembleRelease", "bundleRelease", "packageRelease", "signReleaseBundle")
 }.configureEach {
-    dependsOn(verifyBundledCore, verifyHevBundle, verifyLibXrayBuildContract, verifyReleasePersistenceSchema)
+    dependsOn(verifyReleaseSigning, verifyBundledCore, verifyHevBundle, verifyLibXrayBuildContract, verifyReleasePersistenceSchema)
 }

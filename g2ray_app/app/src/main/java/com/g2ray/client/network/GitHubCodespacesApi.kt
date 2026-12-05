@@ -1,11 +1,19 @@
 package com.g2ray.client.network
 
+import com.squareup.moshi.JsonDataException
+
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody
+import okio.BufferedSink
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
@@ -57,13 +65,15 @@ object GitHubNetwork {
         loggingEnabled: Boolean,
         protectSocket: ((Socket) -> Boolean)? = null,
         dnsLookup: ((String) -> List<InetAddress>)? = null
+    ): GitHubCodespacesApiService = createApiService(
+        WorkerNetwork.createHttpClient(loggingEnabled, protectSocket, dnsLookup)
+    )
+
+    internal fun createApiService(
+        httpClient: OkHttpClient,
+        baseUrl: String = API_BASE_URL
     ): GitHubCodespacesApiService {
-        val client: OkHttpClient = WorkerNetwork.createHttpClient(
-            loggingEnabled,
-            protectSocket,
-            dnsLookup
-        )
-            .newBuilder()
+        val client = httpClient.newBuilder()
             // GitHub lifecycle calls are short control-plane requests. Keep a
             // stalled API path from making a user wait for the route deadline.
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -71,17 +81,28 @@ object GitHubNetwork {
             .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
+                val original = chain.request()
+                val request = original.newBuilder()
                     .header("Accept", ACCEPT)
                     .header("X-GitHub-Api-Version", API_VERSION)
                     .header("User-Agent", USER_AGENT)
-                    .build()
-                chain.proceed(request)
+                if (original.method == "POST") {
+                    val body = checkNotNull(original.body)
+                    // Resolve an uncertain lifecycle mutation with status reads, not HTTP replay.
+                    request.post(object : RequestBody() {
+                        override fun contentType() = body.contentType()
+                        override fun contentLength() = body.contentLength()
+                        override fun isDuplex() = body.isDuplex()
+                        override fun isOneShot() = true
+                        override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+                    })
+                }
+                chain.proceed(request.build())
             }
             .build()
         val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
         return Retrofit.Builder()
-            .baseUrl(API_BASE_URL)
+            .baseUrl(baseUrl)
             .client(client)
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
@@ -98,11 +119,15 @@ enum class GitHubCodespacePhase {
 data class GitHubCodespaceProgress(
     val phase: GitHubCodespacePhase,
     val message: String,
-    val attempt: Int
+    val attempt: Int,
+    val retryAfterMs: Long? = null
 )
 
 sealed interface GitHubCodespaceOutcome {
-    data class Ready(val response: GitHubCodespaceResponse) : GitHubCodespaceOutcome
+    data class Ready(
+        val response: GitHubCodespaceResponse,
+        val alreadyAvailable: Boolean = false
+    ) : GitHubCodespaceOutcome
 
     data class Failed(
         val message: String,
@@ -113,7 +138,7 @@ sealed interface GitHubCodespaceOutcome {
         val retryAfterMs: Long? = null
     ) : GitHubCodespaceOutcome
 
-    data class TimedOut(val message: String) : GitHubCodespaceOutcome
+    data class TimedOut(val message: String, val idlePreflightOnly: Boolean = false) : GitHubCodespaceOutcome
 }
 
 class GitHubCodespaceCoordinator(
@@ -126,6 +151,60 @@ class GitHubCodespaceCoordinator(
         .add(KotlinJsonAdapterFactory())
         .build()
         .adapter(GitHubErrorResponse::class.java)
+    private val retryBoundaries = mutableMapOf<ByteString, WakeRetryCooldown>()
+
+    @Synchronized
+    private fun rememberRetryBoundary(credential: ByteString, delayMs: Long?) {
+        if (delayMs == null || delayMs <= 0L) return
+        retryBoundaries.entries.removeAll { (it.value.remainingMs() ?: 0L) <= 0L }
+        retryBoundaries.getOrPut(credential) { WakeRetryCooldown(nowMs) }.record(delayMs)
+    }
+
+    @Synchronized
+    private fun deferredByRetryBoundary(credential: ByteString): GitHubCodespaceOutcome.Failed? {
+        val remainingMs = retryBoundaries[credential]?.remainingMs() ?: return null
+        if (remainingMs <= 0L) {
+            retryBoundaries.remove(credential)
+            return null
+        }
+        return GitHubCodespaceOutcome.Failed(
+            "Waiting for GitHub's requested retry delay.",
+            retryAfterMs = remainingMs
+        )
+    }
+
+    private fun rememberPrimaryLimit(credential: ByteString, response: Response<GitHubCodespaceResponse>) {
+        if (response.headers()["X-RateLimit-Remaining"] != "0") return
+        rememberRetryBoundary(credential, rateLimitRetryAfterMs(
+            retryAfter = response.headers()["Retry-After"],
+            resetEpochSeconds = response.headers()["X-RateLimit-Reset"],
+            nowEpochMs = nowEpochMs()
+        ))
+    }
+
+    /** One optional read of the effective idle setting, off the startup path. */
+    internal suspend fun readIdleStatus(codespaceName: String, token: String): GitHubCodespaceResponse? =
+        withTimeoutOrNull(IDLE_STATUS_TIMEOUT_MS) {
+            val normalizedToken = token.trim()
+            if (normalizedToken.isEmpty() || codespaceName.isBlank()) return@withTimeoutOrNull null
+            val credential = normalizedToken.encodeUtf8().sha256()
+            if (deferredByRetryBoundary(credential) != null) return@withTimeoutOrNull null
+            try {
+                val response = apiService.getCodespace(codespaceName, "Bearer $normalizedToken")
+                if (response.isSuccessful) {
+                    rememberPrimaryLimit(credential, response)
+                    response.body()
+                } else {
+                    failureFrom(response, credential)
+                    null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
+        }
 
     suspend fun ensureAvailable(
         codespaceName: String,
@@ -133,6 +212,7 @@ class GitHubCodespaceCoordinator(
         maxWaitMs: Long = 3 * 60 * 1000L,
         maxAttempts: Int = 60,
         reconcileUncertainWorkerWake: Boolean = false,
+        prioritizeIdleWake: Boolean = false,
         onProgress: (GitHubCodespaceProgress) -> Unit = {}
     ): GitHubCodespaceOutcome {
         val normalizedName = codespaceName.trim()
@@ -145,14 +225,22 @@ class GitHubCodespaceCoordinator(
         }
 
         val authorization = "Bearer $normalizedToken"
+        val credential = normalizedToken.encodeUtf8().sha256()
         val startedAt = nowMs()
         var attempts = 0
         var startRequested = reconcileUncertainWorkerWake
         var uncertainStartFailure: String? = if (reconcileUncertainWorkerWake) "Worker wake response was lost" else null
         var uncertainStoppedChecks = 0
         var consecutiveServerErrors = 0
+        var firstRegularPollAtMs: Long? = null
+        suspend fun sleepBeforePoll(requestedMs: Long) {
+            val remainingMs = (maxWaitMs - (nowMs() - startedAt)).coerceAtLeast(0L)
+            val delayMs = minOf(requestedMs, remainingMs)
+            if (delayMs > 0) sleep(delayMs)
+        }
 
         while (attempts < maxAttempts && nowMs() - startedAt < maxWaitMs) {
+            deferredByRetryBoundary(credential)?.let { return it }
             attempts++
             onProgress(
                 GitHubCodespaceProgress(
@@ -166,8 +254,22 @@ class GitHubCodespaceCoordinator(
                 )
             )
 
+            val idlePreflight = prioritizeIdleWake && attempts == 1
             val statusResponse = try {
-                apiService.getCodespace(normalizedName, authorization)
+                if (idlePreflight) {
+                    withTimeoutOrNull(IDLE_STATUS_TIMEOUT_MS) {
+                        apiService.getCodespace(normalizedName, authorization)
+                    } ?: return GitHubCodespaceOutcome.TimedOut(
+                        "GitHub did not confirm the Codespace status promptly.", idlePreflightOnly = true
+                    )
+                } else {
+                    apiService.getCodespace(normalizedName, authorization)
+                }
+            } catch (_: JsonDataException) {
+                return GitHubCodespaceOutcome.Failed(
+                    "GitHub returned an invalid Codespace status.",
+                    controlPlaneUnavailable = true
+                )
             } catch (error: IOException) {
                 currentCoroutineContext().ensureActive()
                 return GitHubCodespaceOutcome.Failed(
@@ -177,29 +279,39 @@ class GitHubCodespaceCoordinator(
             }
 
             if (!statusResponse.isSuccessful) {
+                firstRegularPollAtMs = null
                 if (statusResponse.code() in 500..599) {
                     consecutiveServerErrors++
-                    if (consecutiveServerErrors >= 3 || statusResponse.headers()["Retry-After"] != null) {
-                        return failureFrom(statusResponse, controlPlaneUnavailable = true)
+                    if (idlePreflight || consecutiveServerErrors >= 3 || statusResponse.headers()["Retry-After"] != null) {
+                        return failureFrom(statusResponse, credential, controlPlaneUnavailable = true)
                     }
-                    sleep((consecutiveServerErrors * 1_000L).coerceAtMost(3_000L))
+                    sleepBeforePoll((consecutiveServerErrors * 1_000L).coerceAtMost(3_000L))
                     continue
                 }
-                return failureFrom(statusResponse)
+                return failureFrom(statusResponse, credential)
             }
+            rememberPrimaryLimit(credential, statusResponse)
             consecutiveServerErrors = 0
 
             val codespace = statusResponse.body()
-                ?: return GitHubCodespaceOutcome.Failed("GitHub returned an empty Codespace response.")
+            if (codespace == null || !identifiesCodespace(codespace, normalizedName) ||
+                (prioritizeIdleWake && codespace.name != normalizedName)
+            ) {
+                return GitHubCodespaceOutcome.Failed(
+                    "GitHub status did not identify the requested Codespace state.",
+                    controlPlaneUnavailable = true
+                )
+            }
+            val state = codespace.state.orEmpty().trim().lowercase()
             if (uncertainStartFailure != null &&
-                (codespace.pending_operation == true || codespace.state.orEmpty().lowercase() !in setOf("shutdown", "stopped"))
+                (codespace.pending_operation == true || state !in setOf("shutdown", "stopped"))
             ) uncertainStoppedChecks = 0
-            when (codespace.state.orEmpty().lowercase()) {
+            when (state) {
                 "available" -> if (codespace.pending_operation != true) {
-                    return GitHubCodespaceOutcome.Ready(codespace)
+                    return GitHubCodespaceOutcome.Ready(codespace, alreadyAvailable = attempts == 1)
                 }
                 "running" -> if (codespace.pending_operation != true) {
-                    return GitHubCodespaceOutcome.Ready(codespace)
+                    return GitHubCodespaceOutcome.Ready(codespace, alreadyAvailable = attempts == 1)
                 }
                 "deleted", "archived", "failed" -> {
                     return GitHubCodespaceOutcome.Failed(
@@ -221,6 +333,7 @@ class GitHubCodespaceCoordinator(
                         }
                     }
                     if (!startRequested && codespace.pending_operation != true) {
+                        deferredByRetryBoundary(credential)?.let { return it }
                         onProgress(
                             GitHubCodespaceProgress(
                                 phase = GitHubCodespacePhase.STARTING,
@@ -230,24 +343,41 @@ class GitHubCodespaceCoordinator(
                         )
                         val startResponse = try {
                             apiService.startCodespace(normalizedName, authorization)
+                        } catch (_: JsonDataException) {
+                            startRequested = true
+                            uncertainStartFailure = "GitHub returned an invalid start response"
+                            sleepBeforePoll(POLL_INTERVAL_MS)
+                            continue
                         } catch (error: IOException) {
                             currentCoroutineContext().ensureActive()
                             // The server may have accepted the POST even if its response was lost.
                             // Check status before allowing a later recovery attempt to retry it.
                             uncertainStartFailure = error.localizedMessage ?: "network unavailable"
                             startRequested = true
-                            sleep(minOf(POLL_INTERVAL_MS, (maxWaitMs - (nowMs() - startedAt)).coerceAtLeast(0L)))
+                            sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
                         }
+                        val startRetryAfter = startResponse.headers()["Retry-After"]
+                        val retryAfterMs = retryAfterDelayMs(startRetryAfter, nowEpochMs())
                         if (startResponse.isSuccessful) {
+                            rememberPrimaryLimit(credential, startResponse)
                             startRequested = true
                             val started = startResponse.body()
-                            if (
-                                started != null &&
-                                started.state.equals("available", ignoreCase = true) &&
-                                started.pending_operation != true
-                            ) {
-                                return GitHubCodespaceOutcome.Ready(started)
+                            if (started == null || !identifiesCodespace(started, normalizedName)) {
+                                uncertainStartFailure = "GitHub returned an unconfirmed start response"
+                            } else {
+                                val startedState = started.state.orEmpty().trim().lowercase()
+                                if (startedState == "available" && started.pending_operation != true) {
+                                    rememberRetryBoundary(credential, retryAfterMs)
+                                    return GitHubCodespaceOutcome.Ready(started)
+                                }
+                                if (startedState == "starting" && startRetryAfter == null) {
+                                    // Check early once after an acknowledged start. Keep the
+                                    // normal cadence for later polls and ambiguous POST replies.
+                                    firstRegularPollAtMs = nowMs() + POLL_INTERVAL_MS
+                                    sleepBeforePoll(FIRST_CONFIRMED_START_POLL_MS)
+                                    continue
+                                }
                             }
                         } else if (startResponse.code() in setOf(304, 409)) {
                             startRequested = true
@@ -257,19 +387,32 @@ class GitHubCodespaceCoordinator(
                             // the state-changing POST in this operation.
                             startRequested = true
                             uncertainStartFailure = "GitHub start returned HTTP ${startResponse.code()}"
-                            if (startResponse.headers()["Retry-After"] != null) {
-                                return failureFrom(startResponse, controlPlaneUnavailable = true)
+                            if (startRetryAfter != null && retryAfterMs != 0L) {
+                                return failureFrom(startResponse, credential, controlPlaneUnavailable = true)
                             }
-                            sleep(POLL_INTERVAL_MS)
+                            sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
                         } else {
-                            return failureFrom(startResponse)
+                            return failureFrom(startResponse, credential)
+                        }
+                        if (retryAfterMs != null && retryAfterMs > 0L) {
+                            rememberRetryBoundary(credential, retryAfterMs)
+                            onProgress(GitHubCodespaceProgress(
+                                phase = GitHubCodespacePhase.WAITING,
+                                message = "Waiting before the next GitHub Codespace status check...",
+                                attempt = attempts,
+                                retryAfterMs = retryAfterMs
+                            ))
+                            sleepBeforePoll(maxOf(POLL_INTERVAL_MS, retryAfterMs))
+                            continue
                         }
                     }
                 }
             }
 
-            sleep(POLL_INTERVAL_MS)
+            val pollDelay = firstRegularPollAtMs?.let { (it - nowMs()).coerceAtLeast(0L) } ?: POLL_INTERVAL_MS
+            firstRegularPollAtMs = null
+            sleepBeforePoll(pollDelay)
         }
 
         return GitHubCodespaceOutcome.TimedOut(
@@ -277,8 +420,12 @@ class GitHubCodespaceCoordinator(
         )
     }
 
+    private fun identifiesCodespace(response: GitHubCodespaceResponse, expectedName: String): Boolean =
+        !response.state.isNullOrBlank() && (response.name == null || response.name == expectedName)
+
     private fun failureFrom(
         response: Response<GitHubCodespaceResponse>,
+        credential: ByteString,
         controlPlaneUnavailable: Boolean = false
     ): GitHubCodespaceOutcome.Failed {
         val bodyMessage = runCatching {
@@ -328,10 +475,12 @@ class GitHubCodespaceCoordinator(
                     nowEpochMs = nowEpochMs()
                 )
             } else null
-        )
+        ).also { rememberRetryBoundary(credential, it.retryAfterMs) }
     }
 
     private companion object {
+        const val IDLE_STATUS_TIMEOUT_MS = 3_000L
+        const val FIRST_CONFIRMED_START_POLL_MS = 1_000L
         const val POLL_INTERVAL_MS = 3_000L
     }
 }

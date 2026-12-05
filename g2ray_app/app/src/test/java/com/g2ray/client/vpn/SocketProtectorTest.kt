@@ -223,6 +223,19 @@ class SocketProtectorTest {
     }
 
     @Test
+    fun dualStackBootstrapKeepsOneIpv6AlternativeWithoutMovingPrimary() {
+        val ipv6 = InetAddress.getByName("2001:db8::1")
+        val firstIpv4 = InetAddress.getByName("203.0.113.1")
+        resolvedAddresses = arrayOf(ipv6, firstIpv4, ipv6, firstIpv4, InetAddress.getByName("203.0.113.2"))
+        assertEquals(listOf("203.0.113.1", ipv6.hostAddress, "203.0.113.2"),
+            SocketProtector.resolveTunnelEndpoints("front.example", 3, includeIpv6Alternative = true))
+        assertEquals(listOf("203.0.113.1"),
+            SocketProtector.resolveTunnelEndpoints("front.example", 1, includeIpv6Alternative = true))
+        assertEquals(listOf("203.0.113.1", "203.0.113.2"),
+            SocketProtector.resolveTunnelEndpoints("front.example", 3))
+    }
+
+    @Test
     fun numericEndpointsNeverInvokeBootstrapDns() {
         assertEquals(listOf("203.0.113.1"), SocketProtector.resolveTunnelEndpoints("203.0.113.1", 3))
         assertEquals(listOf("2001:db8::1"), SocketProtector.resolveTunnelEndpoints("2001:db8::1", 3))

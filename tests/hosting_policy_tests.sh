@@ -39,21 +39,38 @@ pass 'The setup checklist and README specify 89 minutes without starting a runti
 (
     export G2RAY_SOURCE_ONLY=1
     source "$POLICY_SCRIPT"
+    fixture_now=$(command date -u --date='2026-12-03T12:04:00Z' +%s)
+    date() {
+        if [[ "$*" == +%s ]]; then printf '%s\n' "$fixture_now"; else command date "$@"; fi
+    }
     run_gh() {
-        [[ "$*" == "codespace view -c compat-space --json idleTimeoutMinutes --jq .idleTimeoutMinutes // empty" ]] ||
+        [[ "$*" == "codespace view -c compat-space --json name,state,idleTimeoutMinutes,lastUsedAt" ]] ||
             fail 'Checklist requested an operation other than reading the effective timeout'
         [[ "$fixture_minutes" != error ]] || return 1
-        printf '%s\n' "$fixture_minutes"
+        printf '{"name":"%s","state":"%s","idleTimeoutMinutes":%s,"lastUsedAt":"%s"}\n' \
+            "$fixture_name" "$fixture_state" "$fixture_minutes" "$fixture_last_used"
     }
+    fixture_name=compat-space fixture_state=Available fixture_last_used='2026-12-03T15:30:00+03:30'
     fixture_minutes=89
-    [[ $(print_codespace_idle_timeout_check) == *'89 minutes (matches checklist)'* ]] || fail '89-minute timeout not recognized'
+    output=$(print_codespace_idle_timeout_check)
+    [[ "$output" == *'89 minutes (matches checklist)'* && "$output" == *'85 minutes remaining'* ]] ||
+        fail '89-minute timeout or timezone-aware estimate not recognized'
     fixture_minutes=30
     [[ $(print_codespace_idle_timeout_check) == *'30 minutes (expected 89)'* ]] || fail 'Mismatch not reported'
-    for fixture_minutes in error '' null '89.1'; do
+    for fixture_minutes in error '' null '89.1' 241 4; do
         [[ $(print_codespace_idle_timeout_check) == *'unverified'* ]] || fail 'Unavailable timeout reported as known'
     done
+    fixture_minutes=89 fixture_name=other-space
+    [[ $(print_codespace_idle_timeout_check) == *'unverified'* ]] || fail 'Unrelated workspace supplied an estimate'
+    fixture_name=compat-space fixture_state=Shutdown
+    [[ $(print_codespace_idle_timeout_check) == *'Idle-stop estimate: unavailable'* ]] || fail 'Stopped workspace has a countdown'
+    fixture_state=Available fixture_last_used='2026-12-03T12:05:00Z'
+    [[ $(print_codespace_idle_timeout_check) == *'Idle-stop estimate: unavailable'* ]] || fail 'Future last-used time supplied an estimate'
+    fixture_last_used='2026-12-03T10:00:00Z'
+    [[ $(print_codespace_idle_timeout_check) == *'GitHub still reports this Codespace running'* ]] ||
+        fail 'Past estimate incorrectly reported shutdown'
 )
-pass 'Effective setup timeout reports a match, mismatch, or unavailable evidence'
+pass 'Setup idle estimate is scoped, timezone-aware and read-only, including after the estimate has passed'
 
 (
     export G2RAY_SOURCE_ONLY=1

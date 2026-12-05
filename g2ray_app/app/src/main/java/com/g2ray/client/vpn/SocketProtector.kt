@@ -5,6 +5,7 @@ import android.os.ParcelFileDescriptor
 import com.g2ray.client.network.ControlPlaneConnectionPools
 import com.g2ray.client.network.NetworkDnsResolver
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.Socket
 import java.net.UnknownHostException
@@ -65,8 +66,8 @@ object SocketProtector {
     }
 
     @Synchronized
-    fun updateUnderlyingNetwork(network: Network?) {
-        val changed = underlyingNetwork != network
+    fun updateUnderlyingNetwork(network: Network?, linkChanged: Boolean = false) {
+        val changed = underlyingNetwork != network || linkChanged
         if (changed) networkGeneration.incrementAndGet()
         underlyingNetwork = network
         _underlyingNetworks.value = network
@@ -136,15 +137,22 @@ object SocketProtector {
      * circular lookup through the new TUN while preserving the original
      * SNI/Host fields for Codespaces routing.
      */
-    fun resolveTunnelEndpoints(address: String, maxCandidates: Int): List<String> {
+    fun resolveTunnelEndpoints(address: String, maxCandidates: Int, includeIpv6Alternative: Boolean = false): List<String> {
         if (isNumericAddress(address)) {
             return listOf(address)
         }
         val addresses = lookupControlPlane(address)
-        val preferred = addresses.filterIsInstance<Inet4Address>().ifEmpty { addresses }
-        return preferred.mapNotNull { it.hostAddress?.takeIf(String::isNotBlank) }
-            .distinct()
-            .take(maxCandidates.coerceIn(1, 3))
+        val limit = maxCandidates.coerceIn(1, 3)
+        val ipv4 = addresses.filterIsInstance<Inet4Address>().distinct()
+        val ipv6 = addresses.filterIsInstance<Inet6Address>().distinct()
+        val preferred = when {
+            ipv4.isEmpty() -> ipv6
+            // Retain IPv4 as the first choice, but leave one alternative from the other family.
+            includeIpv6Alternative && limit > 1 && ipv6.isNotEmpty() ->
+                listOf(ipv4.first(), ipv6.first()) + ipv4.drop(1)
+            else -> ipv4
+        }
+        return preferred.take(limit).mapNotNull { it.hostAddress?.takeIf(String::isNotBlank) }
             .takeIf { it.isNotEmpty() }
             ?: throw UnknownHostException("No usable address found for $address")
     }

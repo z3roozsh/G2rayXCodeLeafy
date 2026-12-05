@@ -116,8 +116,8 @@ Offline benchmarks and isolated test fixtures remain available. There is no
 claim of a provider-approved safe duration, uninterrupted hosting, instant
 media, or guaranteed reinstatement.
 
-See [the suspension-risk review](HOSTING_POLICY_REVIEW_2026-11-13.md) for the
-initial findings and the subsequent compatibility correction.
+The checks below verify local behavior and config compatibility. Only GitHub
+can confirm why an account was restricted or whether it can be reinstated.
 
 ## Local Verification
 
@@ -191,6 +191,21 @@ The Windows helper `scripts/reopen-codespace.ps1` retains its original arguments
 no new mandatory opt-in argument is needed for an explicit reopen request.
 A provider's Default idle timeout should be respected, not defeated by
 synthetic traffic. Recovery cannot restore a suspended GitHub account.
+
+**Idle-timeout recovery.** In the Codespace panel, open **Recovery / Waker
+Setup > Setup Checklist** to read the effective timeout and an approximate
+time remaining. This is based on GitHub's last-used timestamp, not a
+guarantee of when the host will stop. The panel does not poll GitHub.
+
+Android can read the same metadata for a matching profile using Direct GitHub
+wake. Within five minutes of the estimate, a failed tunnel-route check can
+confirm the stopped state with GitHub without waiting for the usual failure
+count. There is one early wake attempt per idle window, and a Start is sent
+only if GitHub reports a stopped Codespace with no pending operation. If the
+host is still running or the attempt does not restore connectivity, normal
+local recovery and route fallback continue. Healthy tunnels keep their normal
+probe interval. No alarm, periodic wake request, or synthetic activity is
+added. Missing or unusable timing data keeps the existing recovery order.
 
 ## Private Local Exports
 

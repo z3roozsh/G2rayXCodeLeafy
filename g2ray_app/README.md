@@ -37,10 +37,13 @@ backed by the official XTLS `libXray` Android wrapper.
 
 Connection options and their information buttons are under **Settings > Connection
 settings**. Each config's **Share** button offers Copy link and an offline QR.
-The import screen also scans individual or all-config QRs. See the
-[daily-use workflows and options](WORKFLOWS_AND_OPTIONS_2026-10-18.md) for account
-switching, local usage estimates, Quick Settings, bypass routing, and protocol
-tradeoffs.
+The import screen also scans individual or all-config QRs. Select an account
+on Home to switch Codespaces without deleting saved profiles. Usage is a local
+estimate; GitHub billing is authoritative. The G2Ray Quick Settings tile can
+start or stop the selected VPN. Domain and app bypasses intentionally route
+matching traffic outside the tunnel. HTTPS to the exact hosts used for
+connection checks remains tunneled for covered apps so a direct reply cannot
+verify a failing VPN.
 
 Wake setup is optional for an imported profile whose server is already running.
 Start VPN tries that profile directly even when no Worker or GitHub token is
@@ -156,7 +159,10 @@ to the next connection:
 - **IPv4-only compatibility** is off by default. It removes IPv6 consistently
   from Android's VPN interface, Xray's native TUN, and HEV. Android then blocks
   IPv6 instead of letting it bypass the VPN. Use it only when a network or app
-  repeatedly stalls on an unusable IPv6 path.
+  repeatedly stalls on an unusable IPv6 path. With dual-stack capture and
+  seamless failover, the client can keep one IPv6 alternate for the tunnel
+  hostname if the selected physical network returns one and a runtime slot is
+  free. IPv4 stays first. This does not change destination DNS or server egress.
 - **DPI compatibility (experimental)** is off by default. It fragments the TLS
   startup writes and uses native Go TLS to help routes blocked by SNI/DPI. It is
   a reachability fallback, not a speed mode, and may slightly increase connection
@@ -389,6 +395,14 @@ HTTP protocol names distinguish retained connections from new ones. Wake the
 phone before an awake baseline; the test reports whether the device is interactive.
 
 Use `resumeVpnActivity=false` to resume traffic without reopening the VPN UI.
+For a bounded continuous-stream check, select
+`LiveVpnDeviceTest#selectedProfileSustainsPublicEventStream` with `liveVpn=true`,
+`livePublicEventStream=true`, and `smallProbesOnly=true`. It uses one HTTPS
+connection to Wikimedia EventStreams, requires two minutes of complete events,
+caps the response at 8 MiB, and records timings but not event contents. It does
+not need an additional public port or an AI account. It measures stream delivery,
+not model response time or completion of a chat request.
+
 Separate opt-in checks exercise the real Start VPN action, direct wake, and
 protected recovery while VPN is active; see [the test matrix](PRODUCTION_TEST_MATRIX.md).
 The [13 October device follow-up](../DEVICE_RECOVERY_FOLLOWUP_2026-10-13.md)

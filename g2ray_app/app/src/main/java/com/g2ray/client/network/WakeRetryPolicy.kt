@@ -1,6 +1,7 @@
 package com.g2ray.client.network
 
 import kotlinx.coroutines.delay
+import okhttp3.Headers.Companion.headersOf
 
 internal const val MAX_WAKE_RETRY_DELAY_MS = 24 * 60 * 60 * 1000L
 
@@ -51,15 +52,14 @@ internal suspend fun awaitWakeRetryDelay(
     }
 }
 
-/** GitHub specifies seconds for Retry-After and UTC epoch seconds for reset. */
+/** Retry-After accepts a delay in seconds or an HTTP-date; reset is UTC epoch seconds. */
 internal fun rateLimitRetryAfterMs(
-    retryAfterSeconds: String?,
+    retryAfter: String?,
     resetEpochSeconds: String? = null,
     nowEpochMs: Long = System.currentTimeMillis()
 ): Long {
     val maxWaitMs = MAX_WAKE_RETRY_DELAY_MS
-    val retrySeconds = retryAfterSeconds?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
-    val retryDelayMs = retrySeconds?.coerceAtMost(maxWaitMs / 1000L)?.times(1000L)
+    val retryDelayMs = retryAfterDelayMs(retryAfter, nowEpochMs)
     val resetSeconds = resetEpochSeconds?.trim()?.toLongOrNull()?.takeIf { it >= 0L }
     val resetDelayMs = resetSeconds?.let {
         val resetMs = resetSeconds.coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L
@@ -71,4 +71,14 @@ internal fun rateLimitRetryAfterMs(
     }
     // A secondary limit without a usable hint requires at least a minute.
     return 60_000L
+}
+
+internal fun retryAfterDelayMs(header: String?, nowEpochMs: Long): Long? {
+    val value = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    value.toLongOrNull()?.let { seconds ->
+        return seconds.takeIf { it >= 0L }?.coerceAtMost(MAX_WAKE_RETRY_DELAY_MS / 1000L)?.times(1000L)
+    }
+    if (value.length > 64 || value.first() !in 'A'..'Z' || value.any { it.code !in 32..126 }) return null
+    val deadlineMs = headersOf("Retry-After", value).getDate("Retry-After")?.time ?: return null
+    return (deadlineMs.coerceAtLeast(0L) - nowEpochMs.coerceAtLeast(0L)).coerceIn(0L, MAX_WAKE_RETRY_DELAY_MS)
 }

@@ -2204,26 +2204,27 @@ test_cloudflare_waker() {
         return 1
     fi
 
+    if [[ "$wake_secret" =~ [[:cntrl:]] ]]; then
+        printf '  Wake secret contains a control character.\n'
+        return 1
+    fi
+    local -a args=(--request POST --max-time "$WAKER_TEST_TIMEOUT_SEC" --silent --show-error)
+    if [[ -n "$worker_codespace_id" ]]; then
+        args+=(--header "Content-Type: application/json" --data "{\"codespace_id\":\"$worker_codespace_id\"}")
+    fi
     echo -e "  ${DIM}Calling Worker with Authorization: Bearer ...${NC}"
-    response=$({
-        printf 'request = "POST"\n'
-        printf 'url = "%s"\n' "$worker_url"
-        printf 'max-time = "%s"\n' "$WAKER_TEST_TIMEOUT_SEC"
-        printf 'silent\nshow-error\n'
-        printf 'header = "Authorization: Bearer %s"\n' "$wake_secret"
-        [[ -n "$worker_codespace_id" ]] && printf 'header = "Content-Type: application/json"\ndata = "{\\"codespace_id\\":\\"%s\\"}"\n' "$worker_codespace_id"
-    } | curl --config - 2>&1) || {
+    response=$(printf 'Authorization: Bearer %s\n' "$wake_secret" |
+        curl -q "${args[@]}" --header @- --url "$worker_url") || {
         echo -e "  ${RED}Worker call failed.${NC}"
-        printf '%s\n' "$response" | sed 's/^/  /'
         return 1
     }
 
-    if command -v jq >/dev/null 2>&1 && printf '%s' "$response" | jq . >/dev/null 2>&1; then
+    if printf '%s' "$response" | jq -e 'type == "object" and (.ok | type == "boolean")' >/dev/null 2>&1; then
         ok=$(printf '%s' "$response" | jq -r '.ok // false' 2>/dev/null)
         status=$(printf '%s' "$response" | jq -r '.status // empty' 2>/dev/null)
         reason=$(printf '%s' "$response" | jq -r '.reason // empty' 2>/dev/null)
         codespace=$(printf '%s' "$response" | jq -r '.codespace // .body.name // empty' 2>/dev/null)
-        route_ready=$(printf '%s' "$response" | jq -r '.route_ready // empty' 2>/dev/null)
+        route_ready=$(printf '%s' "$response" | jq -r '.route_ready | select(type == "boolean")' 2>/dev/null)
         route_status=$(printf '%s' "$response" | jq -r '.route_probe.http_status // empty' 2>/dev/null)
         route_latency=$(printf '%s' "$response" | jq -r '.route_probe.latency_ms // empty' 2>/dev/null)
         next_action=$(printf '%s' "$response" | jq -r '.next_action // empty' 2>/dev/null)
@@ -2231,9 +2232,11 @@ test_cloudflare_waker() {
         [[ -n "$codespace" ]] && echo -e "  Codespace : ${WHITE}${codespace}${NC}"
         [[ -n "$route_ready" ]] && echo -e "  Route     : ${WHITE}ready=${route_ready} http=${route_status:-unknown} latency=${route_latency:-unknown}ms${NC}"
         [[ -n "$reason" ]] && echo -e "  Reason    : ${YELLOW}${reason}${NC}"
-        [[ -n "$next_action" ]] && echo -e "  Next      : ${WHITE}${next_action}${NC}"
+        [[ -z "$next_action" ]] || printf '  Next      : %s\n' "$next_action"
+        [[ "$ok" == true ]]
     else
-        printf '%s\n' "$response" | sed 's/^/  /'
+        printf '  Worker response could not be verified as a JSON result.\n'
+        return 1
     fi
 }
 
@@ -2343,17 +2346,39 @@ reset_waker_metadata() {
 }
 
 print_codespace_idle_timeout_check() {
-    local minutes
+    local status fields minutes state last_used last_used_epoch now remaining
     if [[ "$G2RAY_CODESPACES_HOST" != 1 ]] || ! valid_codespace_name "$CODESPACE_NAME" ||
-        ! minutes=$(run_gh codespace view -c "$CODESPACE_NAME" --json idleTimeoutMinutes --jq '.idleTimeoutMinutes // empty' 2>/dev/null) ||
-        [[ ! "$minutes" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        ! status=$(run_gh codespace view -c "$CODESPACE_NAME" --json name,state,idleTimeoutMinutes,lastUsedAt 2>/dev/null) ||
+        ! fields=$(jq -er --arg name "$CODESPACE_NAME" '
+            select(.name == $name and (.idleTimeoutMinutes | type == "number"))
+            | [.idleTimeoutMinutes, (.state // "-"), (.lastUsedAt // "-")] | @tsv
+        ' <<< "$status" 2>/dev/null) ||
+        ! IFS=$'\t' read -r minutes state last_used <<< "$fields" ||
+        [[ ! "$minutes" =~ ^[1-9][0-9]{0,2}$ ]] || (( minutes < 5 || minutes > 240 )); then
         printf '\n  Effective idle timeout: unverified. Check this Codespace in GitHub.\n'
-    elif [[ "$minutes" == "$G2RAY_SETUP_IDLE_MINUTES" ]]; then
+        return 0
+    fi
+    if [[ "$minutes" == "$G2RAY_SETUP_IDLE_MINUTES" ]]; then
         printf '\n  Effective idle timeout: %s minutes (matches checklist).\n' "$minutes"
     else
         printf '\n  Effective idle timeout: %s minutes (expected %s).\n' "$minutes" "$G2RAY_SETUP_IDLE_MINUTES"
         printf '  Check the creation settings or owner policy. Saving a new default will not change this workspace.\n'
     fi
+
+    if [[ "$state" != Available && "$state" != Running ]] ||
+        [[ ! "$last_used" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]] ||
+        ! last_used_epoch=$(date --date="$last_used" +%s 2>/dev/null) ||
+        ! now=$(date +%s) || (( last_used_epoch <= 0 || last_used_epoch > now )); then
+        printf '  Idle-stop estimate: unavailable for the current GitHub state.\n'
+        return 0
+    fi
+    remaining=$(( last_used_epoch + minutes * 60 - now ))
+    if (( remaining > 0 )); then
+        printf '  Idle-stop estimate: about %s minutes remaining (from GitHub last-used time).\n' "$(( (remaining + 59) / 60 ))"
+    else
+        printf '  Idle-stop estimate: time reached, but GitHub still reports this Codespace running.\n'
+    fi
+    printf '  Activity can move the actual stop time. This check is read-only.\n'
 }
 
 show_recovery_waker() {
@@ -4304,7 +4329,11 @@ _generate_config_impl() {
         }
         had_previous_config=true
     fi
-    local profile_name handshake conn_idle uplink_only downlink_only buffer_size sniff_quic loglevel sniff_dest key value xhttp_export_mode xhttp_accept_mode
+    local profile_name handshake conn_idle uplink_only downlink_only buffer_size sniff_quic loglevel sniff_dest key value xhttp_export_mode xhttp_accept_mode error_log_json
+    error_log_json=$(jq -Rn --arg path "$LOG_DIR/xray-error.log" '$path') || {
+        rm -f "$previous_config" 2>/dev/null || true
+        return 1
+    }
     while IFS='=' read -r key value; do
         case "$key" in
             name) profile_name="$value" ;;
@@ -4371,7 +4400,7 @@ JSONEOF
     }
     cat > "$candidate_config" << JSONEOF
 {
-  "log": { "loglevel": "${loglevel}", "access": "none", "error": "${LOG_DIR}/xray-error.log" },
+  "log": { "loglevel": "${loglevel}", "access": "none", "error": ${error_log_json} },
   "stats": {},
   "api": { "tag": "api", "services": ["StatsService"] },
   "policy": {

@@ -25,7 +25,7 @@ function makeKv() {
   let putCalls = 0;
   return {
     async get(key) {
-      return store.get(key) || null;
+      return store.get(key) ?? null;
     },
     async put(key, value, options = undefined) {
       putCalls += 1;
@@ -403,8 +403,8 @@ async function testWakeSettlingIncludesRetryMetadata() {
   };
 
   const response = await worker.fetch(makeRequest("/api/wake"), baseEnv({
-    ROUTE_WAIT_MS: "1",
-    ROUTE_POLL_INTERVAL_MS: "1"
+    ROUTE_WAIT_MS: "250",
+    ROUTE_POLL_INTERVAL_MS: "500"
   }), {});
   const body = await responseJson(response);
   assert.equal(response.status, 202);
@@ -591,6 +591,27 @@ async function testGithubHttp429Classification() {
   assert.equal(body.retry_after_epoch, 1780000123);
   assert.match(body.next_action, /GitHub is throttling/);
   console.log("PASS: Worker classifies GitHub HTTP 429 rate limits");
+}
+
+async function testDefinitiveStatusFailuresDoNotStartCodespace() {
+  for (const status of [401, 402, 403, 404, 429]) {
+    const requests = [];
+    globalThis.fetch = async (input, init) => {
+      requests.push({ method: init?.method || "GET", url: String(input) });
+      return new Response(JSON.stringify({ message: "GitHub rejected the status request" }), {
+        status,
+        headers: { "content-type": "application/json", ...(status === 429 ? { "retry-after": "60" } : {}) }
+      });
+    };
+    const response = await worker.fetch(makeRequest("/api/wake"), baseEnv({ WAKE_FAST_PATH: "1" }), {});
+    const body = await responseJson(response);
+    assert.equal(response.status, status);
+    assert.equal(body.ok, false);
+    assert.deepEqual(requests.map(request => request.method), ["GET"]);
+    assert.match(requests[0].url, /api\.github\.com\/user\/codespaces\/[^/]+$/);
+    if (status === 429) assert.equal(response.headers.get("retry-after"), "60");
+  }
+  console.log("PASS: Worker keeps definitive GitHub status failures read-only");
 }
 
 async function testGithubStartDoesNotRetryAmbiguousServerFailure() {
@@ -1063,8 +1084,8 @@ async function testOptionalPortCannotMasqueradeAsPrimaryXhttpReadiness() {
     baseEnv({
       WAKER_KV: kv,
       GITHUB_TOKEN_PRIMARY: "primary-token",
-      ROUTE_WAIT_MS: "1",
-      ROUTE_POLL_INTERVAL_MS: "1"
+      ROUTE_WAIT_MS: "250",
+      ROUTE_POLL_INTERVAL_MS: "500"
     }),
     {}
   );
@@ -1290,7 +1311,7 @@ async function testHealthDoesNotClaimReadyFromSingleDeadlineProbe() {
 
   const response = await worker.fetch(
     makeRequest("/api/health"),
-    baseEnv({ ROUTE_WAIT_MS: "5", ROUTE_READY_STABLE_SLEEP_MS: "25" }),
+    baseEnv({ ROUTE_WAIT_MS: "250", ROUTE_READY_STABLE_SLEEP_MS: "500" }),
     {}
   );
   const body = await responseJson(response);
@@ -1330,7 +1351,7 @@ async function testHealthRequiresStableRouteReadiness() {
 
   const response = await worker.fetch(
     makeRequest("/api/health"),
-    baseEnv({ ROUTE_WAIT_MS: "5", ROUTE_READY_STABLE_SLEEP_MS: "25" }),
+    baseEnv({ ROUTE_WAIT_MS: "250", ROUTE_READY_STABLE_SLEEP_MS: "500" }),
     {}
   );
   const body = await responseJson(response);
@@ -1360,8 +1381,8 @@ async function testColdWakeReturnsAcceptedProgressWithoutHoldingRequestOpen() {
       statusCalls += 1;
       return new Response(JSON.stringify({
         name: "behavior-space",
-        state: "Starting",
-        pending_operation: true,
+        state: "Shutdown",
+        pending_operation: false,
         last_used_at: "2026-05-30T00:00:00Z",
         idle_timeout_minutes: 240
       }), {
@@ -1419,7 +1440,7 @@ async function testHistorySeparatesFailedProbeDurationFromReadyLatency() {
 
   await worker.fetch(
     makeRequest("/api/health"),
-    baseEnv({ WAKER_KV: kv, ROUTE_WAIT_MS: "5", ROUTE_POLL_INTERVAL_MS: "1" }),
+    baseEnv({ WAKER_KV: kv, ROUTE_WAIT_MS: "250", ROUTE_POLL_INTERVAL_MS: "500" }),
     {}
   );
   let history = await responseJson(await worker.fetch(makeRequest("/api/history"), baseEnv({ WAKER_KV: kv }), {}));
@@ -2107,7 +2128,7 @@ async function testWarmWakeCannotConfirmStabilityPastDeadline() {
   const body = await responseJson(response);
   assert.equal(response.status, 202);
   assert.equal(body.route_ready, false);
-  assert.equal(body.route_probe.stable_probes, 1);
+  assert.equal(body.route_probe.stable_probes, 0);
   assert.equal(body.route_probe.route_failure_reason, "route_stability_not_confirmed");
   assert.equal(routeCalls, 1);
   console.log("PASS: warm precheck cannot claim stable readiness after the route deadline");
@@ -2278,7 +2299,7 @@ async function testWorkerRegistrySelectsBoundTokenAndReturnsSafeDirectory() {
     if (url.includes("api.github.com")) {
       authorizations.push(init.headers?.authorization || "");
       return new Response(JSON.stringify({
-        name: "beta-space",
+        name: new URL(url).pathname.split("/").at(-1),
         state: "Available",
         pending_operation: false,
         idle_timeout_minutes: 120
@@ -2342,6 +2363,25 @@ async function testStalledKvRegistryCannotSelectAnotherCodespace() {
   } finally {
     globalThis.setTimeout = originalSetTimeout;
   }
+}
+
+async function testInvalidStoredRegistryCannotChooseDashboardIdentity() {
+  const kv = makeKv();
+  let githubCalls = 0;
+  globalThis.fetch = async () => { githubCalls += 1; throw new Error("Must not wake a dashboard identity"); };
+  for (const value of ["", JSON.stringify({ codespaces: [] }), JSON.stringify({
+    codespaces: [{ id: "team", name: "team-space", token_binding: "WRONG_BINDING" }]
+  })]) {
+    await kv.put("codespace-registry:v1", value);
+    for (const path of ["/api/wake", "/api/codespaces"]) {
+      const response = await worker.fetch(makeRequest(path), baseEnv({ WAKER_KV: kv }), {});
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("retry-after"), "5");
+      assert.equal((await responseJson(response)).error, "codespace_registry_unavailable");
+    }
+  }
+  assert.equal(githubCalls, 0);
+  console.log("PASS: Worker rejects an unusable stored registry without falling back to the dashboard");
 }
 
 async function testExplicitRegistryIdWinsOverAnotherNodesName() {
@@ -2417,7 +2457,142 @@ async function testStalledOptionalHistoryCannotHoldAHealthyResponse() {
   }
 }
 
+async function testWakeUsesConfirmedCodespaceState() {
+  const fixtures = [
+    ["<html>Maintenance</html>", 502, "github_status_invalid"],
+    [JSON.stringify({ state: "Available", name: "other-space" }), 502, "github_status_invalid"],
+    [JSON.stringify({ state: "Starting" }), 202, "codespace_transition_pending"],
+    [JSON.stringify({ state: "Shutdown", pending_operation: true }), 202, "codespace_transition_pending"],
+    [JSON.stringify({ state: "Archived" }), 422, "codespace_unavailable"]
+  ];
+  for (const [payload, expectedStatus, reason] of fixtures) {
+    const methods = [];
+    globalThis.fetch = async (_url, init) => {
+      methods.push(init.method);
+      return new Response(payload);
+    };
+    const response = await worker.fetch(makeRequest("/api/wake"), baseEnv(), {});
+    const body = await responseJson(response);
+    assert.equal(response.status, expectedStatus);
+    assert.equal(body.reason, reason);
+    assert.notEqual(body.start_accepted, true);
+    assert.deepEqual(methods, ["GET"]);
+  }
+  const health = await worker.fetch(makeRequest("/api/health?route=false"), baseEnv(), {});
+  // A well-formed terminal state can be reported by the read-only endpoint.
+  assert.equal(health.status, 200);
+  globalThis.fetch = async () => new Response("<html>Maintenance</html>");
+  const invalid = await worker.fetch(makeRequest("/api/health?route=false"), baseEnv(), {});
+  assert.equal(invalid.status, 502);
+  console.log("PASS: wake checks document identity and avoids starting transitioning or terminal Codespaces");
+}
+
+async function testAmbiguousStartOnlyReportsPolling() {
+  for (const [status, payload] of [[304, null], [409, "{}"], [200, "<html>Maintenance</html>"]]) {
+    const kv = makeKv();
+    globalThis.fetch = async (_url, init) => init.method === "POST"
+      ? new Response(payload, { status })
+      : new Response(JSON.stringify({ state: "Shutdown" }));
+    const response = await worker.fetch(makeRequest("/api/wake"), baseEnv({
+      WAKER_KV: kv, WAKE_COOLDOWN_SECONDS: "60"
+    }), {});
+    const body = await responseJson(response);
+    assert.equal(response.status, 202);
+    assert.equal(body.start_accepted, false);
+    assert.equal(body.route_ready, false);
+    assert.ok(body.poll_after_seconds > 0);
+    assert.equal(await kv.get("successful-wake:behavior-space"), null);
+  }
+  console.log("PASS: unconfirmed starts suggest polling without recording a successful start");
+}
+
+async function testGithubServerRetryAfterIsPreserved() {
+  const methods = [];
+  globalThis.fetch = async (_url, init) => {
+    methods.push(init.method);
+    return new Response("Temporarily unavailable", { status: 503, headers: { "retry-after": "90" } });
+  };
+  const response = await worker.fetch(makeRequest("/api/wake"), baseEnv(), {});
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("retry-after"), "90");
+  assert.deepEqual(methods, ["GET"]);
+  console.log("PASS: GitHub transient failure with Retry-After does not retry the read or start");
+}
+
+async function testHistoryReadFailuresDoNotOverwriteRecords() {
+  const kv = makeKv();
+  const get = kv.get;
+  for (const unavailable of [true, false]) {
+    kv.get = async (key) => {
+      if (!key.startsWith("history:") && !key.startsWith("quota-incident:")) return get(key);
+      if (unavailable) throw new Error("fixture: read unavailable");
+      return "{";
+    };
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      state: "Available", retention_period_minutes: 1440
+    }));
+    const pending = [];
+    const env = baseEnv({ WAKER_KV: kv });
+    const health = await worker.fetch(makeRequest("/api/health?route=false"), env, {
+      waitUntil(task) { pending.push(task); }
+    });
+    assert.equal(health.status, 200);
+    assert.equal((await responseJson(health)).retention_risk, "unknown");
+    await Promise.all(pending);
+    const history = await worker.fetch(makeRequest("/api/history"), env, {});
+    assert.equal(history.status, 503);
+  }
+  assert.equal(await get("history:behavior-space"), null);
+  assert.equal(await get("quota-incident:behavior-space"), null);
+  console.log("PASS: unavailable or corrupt KV history cannot erase records or misstate retention");
+}
+
+async function testWakeCooldownReturnsOnlyRemainingTime() {
+  const kv = makeKv();
+  await kv.put("successful-wake:behavior-space", new Date(Date.now() - 55_500).toISOString());
+  globalThis.fetch = async () => assert.fail("no upstream request during cooldown");
+  const response = await worker.fetch(makeRequest("/api/wake"), baseEnv({
+    WAKER_KV: kv, WAKE_COOLDOWN_SECONDS: "60"
+  }), {});
+  assert.equal(response.status, 429);
+  assert.ok(Number(response.headers.get("retry-after")) > 0);
+  assert.ok(Number(response.headers.get("retry-after")) <= 5);
+  console.log("PASS: successful-wake cooldown advertises only its remaining interval");
+}
+
+async function testSecondRouteProbeAfterDeadlineIsNotCounted() {
+  const originalNow = Date.now;
+  let now = originalNow();
+  let calls = 0;
+  Date.now = () => now;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("api.github.com")) return new Response(JSON.stringify({ state: "Available" }));
+    assert.equal(init.method, "OPTIONS");
+    now += ++calls === 1 ? 250 : 251;
+    return new Response("", { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(makeRequest("/api/wake"), baseEnv({
+      ROUTE_WAIT_MS: "500", ROUTE_READY_STABLE_SLEEP_MS: "0"
+    }), {});
+    const body = await responseJson(response);
+    assert.equal(response.status, 202);
+    assert.equal(body.route_ready, false);
+    assert.equal(body.route_probe.stable_probes, 1);
+    assert.equal(calls, 2);
+  } finally {
+    Date.now = originalNow;
+  }
+  console.log("PASS: a second successful reply arriving outside the primary budget cannot certify readiness");
+}
+
 try {
+  await testWakeUsesConfirmedCodespaceState();
+  await testAmbiguousStartOnlyReportsPolling();
+  await testGithubServerRetryAfterIsPreserved();
+  await testHistoryReadFailuresDoNotOverwriteRecords();
+  await testWakeCooldownReturnsOnlyRemainingTime();
+  await testSecondRouteProbeAfterDeadlineIsNotCounted();
   await testExistingWakeConfigurationRemainsCompatible();
   await testExplicitRegistryIdWinsOverAnotherNodesName();
   await testOverlappingGithubLimitsRespectTheLaterReset();
@@ -2443,6 +2618,7 @@ try {
   await testHealthSkipRoutePreservesGithubFailureGuidance();
   await testAuthorizedWakeCooldownIsOptional();
   await testGithubHttp429Classification();
+  await testDefinitiveStatusFailuresDoNotStartCodespace();
   await testGithubStartDoesNotRetryAmbiguousServerFailure();
   await testQuotaBlockIncludesSurvivalFields();
   await testRetentionMissingFieldsAreUnknown();
@@ -2486,6 +2662,7 @@ try {
   await testMissingSecondaryTokenNeverBorrowsThePrimaryToken();
   await testWorkerRegistrySelectsBoundTokenAndReturnsSafeDirectory();
   await testRegistryAcceptsPrimaryGithubTokenBinding();
+  await testInvalidStoredRegistryCannotChooseDashboardIdentity();
 } finally {
   globalThis.fetch = originalFetch;
 }

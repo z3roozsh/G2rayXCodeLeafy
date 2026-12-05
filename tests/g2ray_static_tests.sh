@@ -1601,14 +1601,14 @@ test_panel_guides_cloudflare_waker_setup() {
         || fail 'wizard/test flow does not use the safer bearer secret form'
     grep_fixed 'WAKER_TEST_TIMEOUT_SEC' "$SCRIPT" \
         || fail 'panel Worker test timeout is not configurable for long wake waits'
-    grep_fixed 'printf '\''max-time = "%s"\n'\'' "$WAKER_TEST_TIMEOUT_SEC"' "$SCRIPT" \
+    grep_fixed '--max-time "$WAKER_TEST_TIMEOUT_SEC"' "$SCRIPT" \
         || fail 'panel Worker test still uses a fixed short curl timeout'
-    grep_fixed 'curl --config -' "$SCRIPT" \
-        || fail 'panel Worker test does not feed the secret-bearing curl config through stdin'
+    grep_fixed 'curl -q "${args[@]}" --header @-' "$SCRIPT" \
+        || fail 'panel Worker test does not feed the secret header through stdin'
     if grep_fixed 'waker-curl' "$SCRIPT"; then
         fail 'panel Worker test still writes the wake secret to a temporary curl config file'
     fi
-    grep_fixed '.route_ready // empty' "$SCRIPT" \
+    grep_fixed '.route_ready | select(type == "boolean")' "$SCRIPT" \
         || fail 'panel Worker test does not show route_ready from the Worker response'
     grep_fixed '.route_probe.http_status // empty' "$SCRIPT" \
         || fail 'panel Worker test does not show route probe HTTP status'
@@ -1937,7 +1937,7 @@ test_xhttp_route_settling_is_observable() {
 test_docs_and_public_configs_are_consistent() {
     for text in 'personal network hobby project' 'full-time VPN' 'Compatibility Status' \
         'Do not rotate accounts' 'not a turnkey VPS deployment tool' \
-        'HOSTING_POLICY_REVIEW_2026-11-13.md' 'Private Local Exports' \
+        'reports local behavior, not GitHub approval' 'Private Local Exports' \
         'This project intentionally does not publish a raw GitHub subscription URL' \
         'configs-to-copy-for-mobile.txt' 'G2RAY_QR_MODE' 'G2RAY_EXTRA_FALLBACK_IPS' \
         'G2RAY_ROUTE_WAIT_SEC' 'insecure=0&allowInsecure=0' 'high-resolution QR PNG files under'

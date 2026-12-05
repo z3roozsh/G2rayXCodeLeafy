@@ -16,6 +16,10 @@ import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.VpnEngineMode
 import com.g2ray.client.network.WakeRetryCooldown
 import com.g2ray.client.network.CodespaceWakeCoordinator
+import com.g2ray.client.network.GitHubCodespaceOutcome
+import com.g2ray.client.network.GitHubCodespaceCoordinator
+import com.g2ray.client.network.GitHubCodespaceResponse
+import com.g2ray.client.network.GitHubCodespacesApiService
 import com.g2ray.client.parser.VlessUriParser
 import java.lang.reflect.InvocationTargetException
 import java.net.InetAddress
@@ -52,6 +56,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 import org.json.JSONObject
+import retrofit2.Response
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.S], application = G2RayApplication::class, shadows = [
@@ -363,7 +368,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.XrayRoute,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
                 )
                 assertTrue(result.success)
                 assertEquals(listOf("203.0.113.2"), bridge.addresses)
@@ -375,6 +380,156 @@ class G2RayVpnServiceStartupTest {
                 SocketProtector.vpnService = null
                 SocketProtector.updateUnderlyingNetwork(null)
             }
+        }
+    }
+
+    @Test
+    fun idleWindowWakesBeforeLocalRepairAndDoesNotWakeAgainOnFailure() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val profile = timedCodespaceProfile(service, minutesSinceLastUse = 89)
+            bridge.rejectionError = "Temporary tunnel failure"
+            var wakeCalls = 0
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Direct GitHub mode must not contact the Worker") },
+                githubWake = { request, _ ->
+                    wakeCalls++
+                    assertEquals(0, bridge.starts)
+                    assertTrue(request.prioritizeIdleWake)
+                    assertEquals(45_000L, request.maxWaitMs)
+                    GitHubCodespaceOutcome.Failed("GitHub requested a cooldown", httpCode = 429, retryAfterMs = 30_000L)
+                }
+            )))
+
+            val result = invokeRoute(
+                service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
+                "Full route failed", RouteFailureScope.XrayRoute,
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+            )
+
+            assertFalse(result.success)
+            assertTrue(result.retryAllowed)
+            assertTrue((result.retryAfterMs ?: 0L) > 0L)
+            assertEquals(1, wakeCalls)
+            assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun expiredIdleStatusCheckStillAllowsNormalWakeAfterLocalRepairFails() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            val profile = timedCodespaceProfile(service, 89)
+            bridge.rejectedAddresses = setOf(profile.address)
+            bridge.rejectionError = "Temporary tunnel failure"
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            var statusCalls = 0
+            var startCalls = 0
+            val github = GitHubCodespaceCoordinator(object : GitHubCodespacesApiService {
+                override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    if (++statusCalls == 1) {
+                        assertEquals(0, bridge.starts)
+                        kotlinx.coroutines.delay(4_000L)
+                    }
+                    return Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Shutdown"))
+                }
+
+                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    assertEquals(1, bridge.starts)
+                    startCalls++
+                    bridge.rejectedAddresses = emptySet()
+                    return Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Available"))
+                }
+            }, nowMs = { testScheduler.currentTime })
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Direct mode does not call the Worker") },
+                githubWake = { request, progress ->
+                    github.ensureAvailable(
+                        request.codespaceName, request.token, request.maxWaitMs,
+                        prioritizeIdleWake = request.prioritizeIdleWake, onProgress = progress
+                    )
+                },
+                nowMs = { testScheduler.currentTime }
+            )))
+
+            val result = invokeRoute(
+                service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
+                "Full route failed", RouteFailureScope.XrayRoute,
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+            )
+
+            assertTrue(result.error, result.success)
+            assertEquals(2, statusCalls)
+            assertEquals(1, startCalls)
+        }
+    }
+
+    @Test
+    fun idleWindowSkipsPriorityForLocalFailureOutsideTheWindowOrWithAnotherOrigin() = runTest {
+        val cases = listOf(
+            Triple(89, RouteFailureScope.PacketEngine, "fixture-space-443.app.github.dev"),
+            Triple(83, RouteFailureScope.XrayRoute, "fixture-space-443.app.github.dev"),
+            Triple(89, RouteFailureScope.XrayRoute, "other-space-443.app.github.dev")
+        )
+        for ((ageMinutes, failure, origin) in cases) {
+            withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+                val profile = timedCodespaceProfile(service, ageMinutes, origin)
+                bridge.rejectedAddresses = emptySet()
+                setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                    override suspend fun probe() = RunningRouteResult(true)
+                })
+                setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                    workerWake = { _, _ -> error("Successful local repair does not require a wake") },
+                    githubWake = { _, _ -> error("Local repair must go first for this failure") }
+                )))
+
+                val result = invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
+                    "Initial route failed", failure,
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                )
+
+                if (origin == "other-space-443.app.github.dev") {
+                    assertFalse(result.retryAllowed)
+                    assertEquals(RouteFailureScope.Configuration, result.failureScope)
+                    assertEquals(0, bridge.starts)
+                } else {
+                    assertTrue("$failure at age $ageMinutes: ${result.error}", result.success)
+                    assertEquals(1, bridge.starts)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun successfulIdleWakeCanRecoverTheExistingCoreWithoutRestartingIt() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            val profile = timedCodespaceProfile(service, 89)
+            bridge.rejectedAddresses = emptySet()
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            assertTrue(invokeRoute(service, "startEngineAndVerify", profile, tun, ActiveVpnEngine.XrayNative, 0L).success)
+            var wakeCalls = 0
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Direct GitHub wake must not contact the Worker") },
+                githubWake = { request, _ ->
+                    wakeCalls++
+                    assertTrue(request.prioritizeIdleWake)
+                    GitHubCodespaceOutcome.Ready(GitHubCodespaceResponse(name = "fixture-space", state = "Available"))
+                }
+            )))
+
+            val result = invokeRoute(
+                service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
+                "Full route failed", RouteFailureScope.XrayRoute,
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+            )
+
+            assertTrue(result.success)
+            assertEquals(1, wakeCalls)
+            assertEquals(1, bridge.starts)
         }
     }
 
@@ -446,7 +601,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
                 )
                 assertTrue(result.success)
                 assertEquals(listOf("203.0.113.3"), bridge.addresses)
@@ -479,7 +634,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
                 )
                 assertFalse(result.success)
                 assertTrue(result.retryAllowed)
@@ -668,7 +823,7 @@ class G2RayVpnServiceStartupTest {
             val result = invokeRoute(
                 service, "recoverRouteWithWorkerAttempt", profile(), tun, 0L,
                 "Initial route timed out", RouteFailureScope.XrayRoute,
-                WakeRetryCooldown(SystemClock::elapsedRealtime)
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
             )
 
             assertFalse(result.retryAllowed)
@@ -723,6 +878,32 @@ class G2RayVpnServiceStartupTest {
         return repository
     }
 
+    private fun timedCodespaceProfile(
+        service: G2RayVpnService,
+        minutesSinceLastUse: Int,
+        origin: String = "fixture-space-443.app.github.dev"
+    ): G2RayProfile {
+        val repository = AccountRepository(InMemorySecureStore())
+        val account = repository.addAccount("Fixture", "", "fixture-space", wakeMode = CodespaceWakeMode.GITHUB_DIRECT)
+        repository.addApiKey(account.id, "Fixture", secret = "fixture-only-token", kind = ApiKeyKind.GITHUB_TOKEN)
+        setField(service, "accountRepository\$delegate", lazyOf(repository))
+        setField(service, "activeAccountId", account.id)
+        setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+        val timer = CodespaceIdleWakeTimer().apply {
+            observe(
+                IdleWakeTarget(0, account.id, "fixture-space"),
+                GitHubCodespaceResponse(
+                    name = "fixture-space", state = "Available",
+                    last_used_at = "2030-01-01T00:00:00Z", idle_timeout_minutes = 89
+                ),
+                wallMs = 1_893_456_000_000L + minutesSinceLastUse * 60_000L,
+                elapsedMs = SystemClock.elapsedRealtime()
+            )
+        }
+        setField(service, "codespaceIdleWakeTimer", timer)
+        return profile(origin = origin)
+    }
+
     private suspend fun TestScope.withRejectedConfigService(
         runningRouteProbe: RunningRouteProbe = RunningRouteProbe { error("A rejected config must not probe the network") },
         block: suspend (G2RayVpnService, ParcelFileDescriptor, RejectingBridge) -> Unit
@@ -775,9 +956,11 @@ class G2RayVpnServiceStartupTest {
             .apply { isAccessible = true }.set(service, value)
     }
 
-    private fun profile(address: String = "203.0.113.1", extra: String? = null): G2RayProfile = VlessUriParser.parse(
+    private fun profile(
+        address: String = "203.0.113.1", extra: String? = null, origin: String = "validation.example"
+    ): G2RayProfile = VlessUriParser.parse(
         "vless://00000000-0000-4000-8000-000000000001@$address:443" +
-            "?encryption=none&security=tls&sni=validation.example&host=validation.example" +
+            "?encryption=none&security=tls&sni=$origin&host=$origin" +
             "&alpn=h2&type=xhttp&path=%2F&mode=packet-up" +
             (extra?.let { "&extra=${android.net.Uri.encode(it)}" } ?: "")
     ).getOrThrow()

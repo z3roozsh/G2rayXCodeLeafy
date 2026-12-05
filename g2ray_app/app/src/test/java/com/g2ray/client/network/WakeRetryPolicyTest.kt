@@ -8,6 +8,17 @@ import kotlinx.coroutines.test.runTest
 
 class WakeRetryPolicyTest {
     @Test
+    fun datedRetryAfterUsesTheLaterDeadlineAndExpires() {
+        val date = "Tue, 01 Jan 2030 00:01:30 GMT"
+        val now = 1_893_456_000_500L
+        assertEquals(89_500L, rateLimitRetryAfterMs(date, null, now))
+        assertEquals(119_500L, rateLimitRetryAfterMs(date, "1893456120", now))
+        assertEquals(0L, rateLimitRetryAfterMs(date, null, now + 89_500L))
+        assertEquals(MAX_WAKE_RETRY_DELAY_MS, rateLimitRetryAfterMs(date, null, 0L))
+        assertEquals(60_000L, rateLimitRetryAfterMs("invalid date", null, now))
+    }
+
+    @Test
     fun earlyRetryKeepsTheFullDelayWithoutAnExplicitMinimumOverride() = runTest {
         var now = 0L
         awaitWakeRetryDelay(2_500L, nowMs = { now }, sleep = { now += it },

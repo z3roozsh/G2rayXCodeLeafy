@@ -10,9 +10,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.RouteInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -166,12 +168,28 @@ class G2RayVpnService : VpnService() {
     private var desiredConnected = false
     private var routeReverifyJob: Job? = null
     private var networkHandoffJob: Job? = null
+    private var networkMonitorRetryJob: Job? = null
     @Volatile
     private var routeRecoveryInProgress = false
     private var activeProfile: G2RayProfile? = null
     private var activeAccountId: String? = null
     @Volatile
     private var underlyingNetwork: Network? = null
+    private var underlyingLinkSnapshot: UnderlyingLinkSnapshot? = null
+
+    private data class UnderlyingLinkSnapshot(
+        val interfaceName: String?,
+        val addresses: Set<Pair<java.net.InetAddress, Int>>,
+        val defaultRoutes: Set<RouteInfo>,
+        val dnsServers: Set<java.net.InetAddress>
+    ) {
+        constructor(link: LinkProperties) : this(
+            link.interfaceName,
+            link.linkAddresses.map { it.address to it.prefixLength }.toSet(),
+            link.routes.filter { it.isDefaultRoute }.toSet(),
+            link.dnsServers.toSet()
+        )
+    }
     @Volatile
     private var waitingForUnderlyingNetwork = false
     private val underlyingNetworkGeneration = AtomicLong(0)
@@ -238,6 +256,7 @@ class G2RayVpnService : VpnService() {
     private val codespaceWakeCoordinator by lazy {
         CodespaceWakeCoordinator(workerCoordinator, githubCoordinator)
     }
+    private val codespaceIdleWakeTimer = CodespaceIdleWakeTimer()
     private var speedSampler: TrafficSpeedSampler? = null
     private var requestedEngineMode = VpnEngineMode.Auto
     private var fastDnsEnabled = false
@@ -298,6 +317,8 @@ class G2RayVpnService : VpnService() {
         private const val PRE_WAKE_ALTERNATIVE_ATTEMPTS = 1
         private const val MAX_BACKUP_ROUTE_CANDIDATES = 6
         private const val WORKER_ROUTE_RECOVERY_TIMEOUT_MS = 3 * 60 * 1000L
+        private const val IDLE_PRIORITY_WAKE_TIMEOUT_MS = 45_000L
+        private const val IDLE_PRIORITY_ROUTE_CHECK_MS = 5_000L
         private const val DIRECT_ROUTE_SETTLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val DIRECT_ROUTE_PROBE_INTERVAL_MS = 3_000L
         private const val SESSION_PROFILE_HEALTH_MAX_AGE_MS = 15 * 60 * 1000L
@@ -355,11 +376,12 @@ class G2RayVpnService : VpnService() {
         internal fun routeHealthCheckDelayMs(
             routeSuccess: Boolean,
             trafficIsAdvancing: Boolean,
-            routeFailureCount: Int
+            routeFailureCount: Int,
+            idleRouteLoss: Boolean = false
         ): Long {
             return if (
                 !routeSuccess &&
-                !trafficIsAdvancing &&
+                (!trafficIsAdvancing || idleRouteLoss) &&
                 routeFailureCount in 1 until ROUTE_HEALTH_FAILURES_BEFORE_RECOVERY
             ) {
                 ROUTE_HEALTH_CONFIRM_RETRY_MS
@@ -1532,7 +1554,7 @@ class G2RayVpnService : VpnService() {
         cleanupTunnel(
             finalState = if (retainingInterface) TunnelState.Blocked else TunnelState.Error,
             finalMessage = if (retainingInterface) {
-                "$message Internet remains blocked. Retry after correcting the settings, or disconnect explicitly."
+                "$message Traffic from apps covered by this VPN remains blocked. Retry after correcting the settings, or disconnect explicitly."
             } else {
                 "$message No capture interface is available; enable Android's Block connections without VPN."
             },
@@ -1973,14 +1995,29 @@ class G2RayVpnService : VpnService() {
                                 SystemClock.elapsedRealtime() + ROUTE_HEALTH_CHECK_INTERVAL_MS
                             continue
                         }
+                        var idleRouteLoss = false
                         if (route.success) {
                             routeFailureCount = 0
+                            if (codespaceIdleWakeTimer.needsRefresh(SystemClock.elapsedRealtime())) {
+                                observeCodespaceIdleTime()
+                            }
                         } else {
                             routeFailureCount++
-                            if (
-                                shouldRecoverImmediatelyForLocalSocksFailure(route.error) ||
+                            val recoverNormally = shouldRecoverImmediatelyForLocalSocksFailure(route.error) ||
                                 routeHealthFailureRequiresRecovery(routeFailureCount, trafficIsAdvancing)
-                            ) {
+                            idleRouteLoss = route.failureScope == RouteFailureScope.XrayRoute &&
+                                codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
+                            // In this window the provider can corroborate a failed route even
+                            // if local byte counters are still moving. A status read alone
+                            // never restarts a healthy server or changes the tunnel state.
+                            val stoppedNearIdle = !recoverNormally && idleRouteLoss &&
+                                confirmIdleShutdown(networkGeneration)
+                            if (!routeNetworkIsCurrent(networkGeneration)) {
+                                routeFailureCount = 0
+                                nextRouteHealthCheckAt = SystemClock.elapsedRealtime() + ROUTE_HEALTH_CHECK_INTERVAL_MS
+                                continue
+                            }
+                            if (recoverNormally || stoppedNearIdle) {
                                 scheduleRouteRecovery(
                                     route.error ?: "Tunnel route stopped responding",
                                     failureScope = route.failureScope
@@ -1996,7 +2033,8 @@ class G2RayVpnService : VpnService() {
                             routeHealthCheckDelayMs(
                                 routeSuccess = route.success,
                                 trafficIsAdvancing = trafficIsAdvancing,
-                                routeFailureCount = routeFailureCount
+                                routeFailureCount = routeFailureCount,
+                                idleRouteLoss = idleRouteLoss
                             )
                     }
                 } finally {
@@ -2075,6 +2113,7 @@ class G2RayVpnService : VpnService() {
         )
         startTrafficUpdates()
         startCoreHealthMonitor()
+        observeCodespaceIdleTime()
         return true
     }
 
@@ -2159,7 +2198,13 @@ class G2RayVpnService : VpnService() {
                 liveRouteProfilesFor(profile),
                 maxProfiles = if (seamlessFailoverEnabled) MAX_LIVE_ROUTE_PROFILES else 1
             ) { address ->
-                interruptibleDnsLookup { SocketProtector.resolveTunnelEndpoints(address, MAX_LIVE_ROUTE_PROFILES) }
+                interruptibleDnsLookup {
+                    SocketProtector.resolveTunnelEndpoints(
+                        address,
+                        maxCandidates = if (seamlessFailoverEnabled) MAX_LIVE_ROUTE_PROFILES else 1,
+                        includeIpv6Alternative = !ipv4Only
+                    )
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -2366,7 +2411,9 @@ class G2RayVpnService : VpnService() {
     private data class WakeRecoveryConfig(
         val request: CodespaceWakeRequest,
         val workerApiKeyId: String?,
-        val githubApiKeyId: String?
+        val githubApiKeyId: String?,
+        val accountId: String,
+        val accountEnabled: Boolean
     )
 
     private fun activeWakeRecoveryConfig(accountId: String? = activeAccountId): WakeRecoveryConfig? {
@@ -2404,8 +2451,113 @@ class G2RayVpnService : VpnService() {
         return WakeRecoveryConfig(
             request = request,
             workerApiKeyId = workerKey?.id,
-            githubApiKeyId = githubKey?.id
+            githubApiKeyId = githubKey?.id,
+            accountId = account.id,
+            accountEnabled = account.enabled
         )
+    }
+
+    private fun idleWakeTarget(
+        profile: G2RayProfile,
+        lifecycleToken: Long,
+        wake: WakeRecoveryConfig
+    ): IdleWakeTarget? {
+        val request = wake.request
+        val codespaceName = request.githubCodespaceName.trim()
+        if (wake.accountId != activeAccountId || !wake.accountEnabled ||
+            !CodespaceProfileIdentity.matches(profile, codespaceName) ||
+            WakeBackendSelector.order(request.mode, request.workerConfigured, request.githubDirectConfigured)
+                .firstOrNull() != WakeControlBackend.GITHUB_DIRECT
+        ) return null
+        return IdleWakeTarget(lifecycleToken, wake.accountId, codespaceName)
+    }
+
+    private fun observeCodespaceIdleTime() {
+        val tun = vpnInterface ?: return
+        val profile = activeProfile ?: return
+        val wake = if (activeAccountId != null && CodespaceProfileIdentity.hasKnownOrigin(profile)) {
+            activeWakeRecoveryConfig()
+        } else null
+        val target = wake?.let { idleWakeTarget(profile, activeLifecycleToken, it) }
+        val githubToken = wake?.request?.githubToken
+        if (target == null || githubToken == null) {
+            codespaceIdleWakeTimer.clear()
+            return
+        }
+        if (!codespaceIdleWakeTimer.canObserve(target, SystemClock.elapsedRealtime())) return
+
+        scope.launch {
+            if (!isTunnelCurrent(target.lifecycleToken, tun) || waitingForUnderlyingNetwork) return@launch
+            if (!codespaceIdleWakeTimer.beginObservation(target, SystemClock.elapsedRealtime())) return@launch
+            val status = githubCoordinator.readIdleStatus(target.codespaceName, githubToken) ?: return@launch
+            synchronized(this@G2RayVpnService) {
+                // Lifecycle and account bind this metadata; LTE/Wi-Fi handoffs do not invalidate it.
+                if (isTunnelCurrent(target.lifecycleToken, tun)) {
+                    val currentWake = activeWakeRecoveryConfig() ?: return@synchronized
+                    val currentProfile = activeProfile ?: return@synchronized
+                    if (idleWakeTarget(currentProfile, target.lifecycleToken, currentWake) == target) {
+                        codespaceIdleWakeTimer.observe(target, status, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun confirmIdleShutdown(networkGeneration: Long): Boolean {
+        val tun = vpnInterface ?: return false
+        val profile = activeProfile ?: return false
+        val wake = activeWakeRecoveryConfig() ?: return false
+        val target = idleWakeTarget(profile, activeLifecycleToken, wake) ?: return false
+        val githubToken = wake.request.githubToken ?: return false
+        val startedAt = SystemClock.elapsedRealtime()
+        if (!codespaceIdleWakeTimer.beginFailureStatusCheck(target, startedAt)) return false
+        val status = githubCoordinator.readIdleStatus(target.codespaceName, githubToken)
+        currentCoroutineContext().ensureActive()
+        val current = routeNetworkIsCurrent(networkGeneration) && isTunnelCurrent(target.lifecycleToken, tun) &&
+            activeWakeRecoveryConfig()?.let { idleWakeTarget(profile, target.lifecycleToken, it) } == target
+        val confirmed = current &&
+            codespaceIdleWakeTimer.confirmsShutdown(target, status, SystemClock.elapsedRealtime())
+        if (BuildConfig.DEBUG && current) {
+            Log.i("G2RayVpnService", "idle_shutdown_confirmed=$confirmed elapsed_ms=" +
+                "${SystemClock.elapsedRealtime() - startedAt}")
+        }
+        return confirmed
+    }
+
+    private suspend fun requestRecoveryWake(
+        wake: WakeRecoveryConfig,
+        profile: G2RayProfile,
+        tun: ParcelFileDescriptor,
+        lifecycleToken: Long,
+        maxWaitMs: Long,
+        retryCooldown: WakeRetryCooldown,
+        prioritizeIdleWake: Boolean = false
+    ): CodespaceWakeOutcome {
+        val outcome = codespaceWakeCoordinator.ensureReady(
+            request = wake.request,
+            maxWaitMs = maxWaitMs,
+            prioritizeIdleWake = prioritizeIdleWake
+        ) { progress ->
+            retryCooldown.record(progress.retryAfterMs)
+            markTunnelUnverified(progress.message)
+        }
+        if (outcome is CodespaceWakeOutcome.Ready && isTunnelCurrent(lifecycleToken, tun)) {
+            activeAccountId?.let { id ->
+                runCatching { com.g2ray.client.data.QuotaEstimateStore(secureStore).clearConfirmedBlock(id) }
+            }
+            val keyId = when (outcome.backend) {
+                WakeControlBackend.WORKER -> wake.workerApiKeyId
+                WakeControlBackend.GITHUB_DIRECT -> wake.githubApiKeyId
+            }
+            keyId?.let { runCatching { accountRepository.updateApiKeyLastUsed(it) } }
+            val target = idleWakeTarget(profile, lifecycleToken, wake)
+            if (target != null && outcome.githubResponse != null) {
+                codespaceIdleWakeTimer.observe(
+                    target, outcome.githubResponse, System.currentTimeMillis(), SystemClock.elapsedRealtime()
+                )
+            }
+        }
+        return outcome
     }
 
     private suspend fun restartRouteOnce(
@@ -2626,9 +2778,12 @@ class G2RayVpnService : VpnService() {
         initialError: String,
         initialFailureScope: RouteFailureScope = RouteFailureScope.Unknown
     ): RunningRouteResult {
+        val deadlineMs = SystemClock.elapsedRealtime() + WORKER_ROUTE_RECOVERY_TIMEOUT_MS
         val retryCooldown = WakeRetryCooldown(SystemClock::elapsedRealtime)
         return withTimeoutOrNull(WORKER_ROUTE_RECOVERY_TIMEOUT_MS) {
-            recoverRouteWithinDeadline(profile, tun, lifecycleToken, initialError, initialFailureScope, retryCooldown)
+            recoverRouteWithinDeadline(
+                profile, tun, lifecycleToken, initialError, initialFailureScope, retryCooldown, deadlineMs
+            )
         } ?: RunningRouteResult(
             false, "Tunnel recovery deadline reached; automatic retry remains enabled",
             retryAfterMs = retryCooldown.remainingMs()
@@ -2641,7 +2796,8 @@ class G2RayVpnService : VpnService() {
         lifecycleToken: Long,
         initialError: String,
         initialFailureScope: RouteFailureScope,
-        retryCooldown: WakeRetryCooldown
+        retryCooldown: WakeRetryCooldown,
+        deadlineMs: Long
     ): RunningRouteResult {
         var recoveryError = initialError
         while (isTunnelCurrent(lifecycleToken, tun)) {
@@ -2655,7 +2811,8 @@ class G2RayVpnService : VpnService() {
                 lifecycleToken = lifecycleToken,
                 initialError = recoveryError,
                 initialFailureScope = initialFailureScope,
-                retryCooldown = retryCooldown
+                retryCooldown = retryCooldown,
+                deadlineMs = deadlineMs
             )
             val route = if (recovered.success) routeOnCurrentNetwork(
                 recovered, recovered.verifiedNetworkGeneration ?: recoveryNetworkGeneration
@@ -2681,9 +2838,32 @@ class G2RayVpnService : VpnService() {
         lifecycleToken: Long,
         initialError: String,
         initialFailureScope: RouteFailureScope,
-        retryCooldown: WakeRetryCooldown
+        retryCooldown: WakeRetryCooldown,
+        deadlineMs: Long
     ): RunningRouteResult {
         var lastError = initialError
+        val nowMs = SystemClock.elapsedRealtime()
+        val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
+            codespaceIdleWakeTimer.isNear(nowMs) && !waitingForUnderlyingNetwork &&
+            isTunnelCurrent(lifecycleToken, tun)
+        ) {
+            val wake = activeWakeRecoveryConfig()
+            val target = wake?.let { idleWakeTarget(profile, lifecycleToken, it) }
+            val wakeBudgetMs = minOf(IDLE_PRIORITY_WAKE_TIMEOUT_MS, deadlineMs - nowMs)
+            if (wake != null && target != null && wakeBudgetMs > 0 &&
+                codespaceIdleWakeTimer.claimIfNear(target, nowMs)
+            ) {
+                markTunnelUnverified("The route failed near the estimated Codespace idle timeout. Checking GitHub first...")
+                requestRecoveryWake(wake, profile, tun, lifecycleToken, wakeBudgetMs, retryCooldown, prioritizeIdleWake = true)
+            } else null
+        } else null
+        if (earlyWake is CodespaceWakeOutcome.Ready && !earlyWake.githubAlreadyAvailable &&
+            !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)
+        ) {
+            // A newly available host may be usable through the existing core.
+            val route = withTimeoutOrNull(IDLE_PRIORITY_ROUTE_CHECK_MS) { verifyRouteAfterTransition() }
+            if (route?.success == true) return route
+        }
         if (initialFailureScope == RouteFailureScope.PacketEngine && activeEngine == ActiveVpnEngine.Hev) {
             markTunnelUnverified("The Android packet path stalled; restarting HEV without waking Codespaces...")
             val hevRepair = restartHevDataPathOnce(tun, lifecycleToken)
@@ -2717,28 +2897,23 @@ class G2RayVpnService : VpnService() {
         ) return fastAlternative
         lastError = fastAlternative?.error ?: lastError
 
-        val wake = activeWakeRecoveryConfig(activeAccountId)
-        if (wake == null) {
-            return tryAlternativeStoredProfiles(profile, tun, lifecycleToken)
-                ?: RunningRouteResult(false, "$lastError No Codespace wake method is configured.")
-        }
-        val outcome = codespaceWakeCoordinator.ensureReady(
-            request = wake.request,
-            maxWaitMs = WORKER_ROUTE_RECOVERY_TIMEOUT_MS
-        ) { progress ->
-            retryCooldown.record(progress.retryAfterMs)
-            markTunnelUnverified(progress.message)
+        // A timed-out initial GET could not have started the host. Only this
+        // case can proceed to the usual wake after local alternatives fail.
+        val outcome = earlyWake?.takeUnless {
+            it is CodespaceWakeOutcome.TimedOut && it.idlePreflightOnly && it.retryAfterMs == null
+        } ?: run {
+            val wake = activeWakeRecoveryConfig()
+                ?: return tryAlternativeStoredProfiles(profile, tun, lifecycleToken)
+                    ?: RunningRouteResult(false, "$lastError No Codespace wake method is configured.")
+            val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0L) {
+                return RunningRouteResult(false, "Tunnel recovery deadline reached; automatic retry remains enabled",
+                    retryAfterMs = retryCooldown.remainingMs())
+            }
+            requestRecoveryWake(wake, profile, tun, lifecycleToken, remainingMs, retryCooldown)
         }
         when (outcome) {
             is CodespaceWakeOutcome.Ready -> {
-                activeAccountId?.let { id ->
-                    runCatching { com.g2ray.client.data.QuotaEstimateStore(secureStore).clearConfirmedBlock(id) }
-                }
-                val keyId = when (outcome.backend) {
-                    WakeControlBackend.WORKER -> wake.workerApiKeyId
-                    WakeControlBackend.GITHUB_DIRECT -> wake.githubApiKeyId
-                }
-                keyId?.let { runCatching { accountRepository.updateApiKeyLastUsed(it) } }
                 if (!outcome.routeReady) {
                     val directRoute = waitForDirectRouteAfterStart(
                         profile = profile,
@@ -2918,16 +3093,25 @@ class G2RayVpnService : VpnService() {
                 )
                 if (!desiredConnected || !isTunnelCurrent(token, tun)) break
                 lifecycleOperationMutex.withLock {
-                    val profile = activeProfile ?: return@withLock
+                    if (!desiredConnected || !isTunnelCurrent(token, tun)) return@launch
+                    val profile = activeProfile
+                    if (profile == null) {
+                        withContext(Dispatchers.Main) {
+                            if (desiredConnected && isTunnelCurrent(token, tun)) {
+                                failClosed("No active VPN profile is available to reconnect")
+                            }
+                        }
+                        return@launch
+                    }
                     val route = try {
-                        recoverRouteWithWorker(profile, tun, token, reason)
+                        recoverRouteWithWorker(profile, tun, token, retryReason)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
                         RunningRouteResult(false, error.localizedMessage ?: "Recovery temporarily unavailable")
                     }
                     retryWaitMs = route.retryAfterMs
-                    retryReason = route.error ?: reason
+                    retryReason = route.error ?: retryReason
                     retryNetworkGeneration = underlyingNetworkGeneration.get()
                     withContext(Dispatchers.Main) {
                         if (!desiredConnected || !isTunnelCurrent(token, tun)) return@withContext
@@ -2939,7 +3123,7 @@ class G2RayVpnService : VpnService() {
                         } else if (!route.retryAllowed) {
                             failClosed(route.error ?: "VPN needs configuration changes")
                         } else {
-                            markTunnelUnverified("${route.error ?: reason} Retrying automatically...")
+                            markTunnelUnverified("$retryReason Retrying automatically...")
                         }
                     }
                     if (route.success || !route.retryAllowed) return@launch
@@ -2948,8 +3132,9 @@ class G2RayVpnService : VpnService() {
         }
     }
 
+    @Synchronized
     private fun registerUnderlyingNetworkMonitor() {
-        if (underlyingNetworkCallback != null) {
+        if (destroyed || underlyingNetworkCallback != null) {
             return
         }
         val connectivityManager = getSystemService(ConnectivityManager::class.java)
@@ -2963,19 +3148,20 @@ class G2RayVpnService : VpnService() {
             lostUnderlyingNetworks.clear()
         }
 
+        var mergingInitialSnapshot = true
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (underlyingNetworkCallback !== this) {
-                    return
+            override fun onAvailable(network: Network) = synchronized(this@G2RayVpnService) {
+                if (underlyingNetworkCallback !== this || destroyed) {
+                    return@synchronized
                 }
                 if (usesPlatformBestUnderlyingNetwork) {
                     applyUnderlyingNetwork(network, triggerVerification = true)
-                    return
+                    return@synchronized
                 }
                 synchronized(availableUnderlyingNetworks) {
                     lostUnderlyingNetworks.remove(network)
                 }
-                if (underlyingNetwork != null) return
+                if (underlyingNetwork != null) return@synchronized
                 // The request itself guarantees INTERNET + NOT_VPN. Use this
                 // provisional network immediately on older Android releases;
                 // onCapabilitiesChanged will score and replace it if needed.
@@ -2985,9 +3171,9 @@ class G2RayVpnService : VpnService() {
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities
-            ) {
-                if (underlyingNetworkCallback !== this) {
-                    return
+            ) = synchronized(this@G2RayVpnService) {
+                if (underlyingNetworkCallback !== this || destroyed) {
+                    return@synchronized
                 }
                 if (usesPlatformBestUnderlyingNetwork) {
                     applyUnderlyingNetwork(
@@ -2996,7 +3182,7 @@ class G2RayVpnService : VpnService() {
                         },
                         triggerVerification = true
                     )
-                    return
+                    return@synchronized
                 }
                 synchronized(availableUnderlyingNetworks) {
                     if (underlyingNetworkScore(networkCapabilities) == Int.MIN_VALUE) {
@@ -3012,18 +3198,31 @@ class G2RayVpnService : VpnService() {
                 )
             }
 
-            override fun onLost(network: Network) {
-                if (underlyingNetworkCallback !== this) {
-                    return
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                synchronized(this@G2RayVpnService) {
+                    if (underlyingNetworkCallback !== this || network != underlyingNetwork || destroyed) return
+                    val previous = underlyingLinkSnapshot
+                    val current = UnderlyingLinkSnapshot(linkProperties)
+                    underlyingLinkSnapshot = current
+                    // A DHCP or carrier reconfiguration can retain the same Network handle.
+                    if (previous != null && previous != current) {
+                        applyUnderlyingNetwork(network, triggerVerification = true, linkChanged = true)
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) = synchronized(this@G2RayVpnService) {
+                if (underlyingNetworkCallback !== this || destroyed) {
+                    return@synchronized
                 }
                 if (usesPlatformBestUnderlyingNetwork) {
                     if (underlyingNetwork == network) {
                         applyUnderlyingNetwork(null, triggerVerification = true)
                     }
-                    return
+                    return@synchronized
                 }
                 synchronized(availableUnderlyingNetworks) {
-                    lostUnderlyingNetworks.add(network)
+                    if (mergingInitialSnapshot) lostUnderlyingNetworks.add(network)
                     availableUnderlyingNetworks.remove(network)
                 }
                 applyUnderlyingNetwork(
@@ -3038,26 +3237,56 @@ class G2RayVpnService : VpnService() {
             .build()
         underlyingNetworkCallback = callback
         usesPlatformBestUnderlyingNetwork = false
-        val callbackRegistered = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                usesPlatformBestUnderlyingNetwork = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            usesPlatformBestUnderlyingNetwork = true
+            val registered = runCatching {
                 registerPlatformBestNetworkCallback(connectivityManager, request, callback)
-            } else {
-                connectivityManager.registerNetworkCallback(request, callback)
-            }
-        }.isSuccess
-        if (!callbackRegistered) {
-            underlyingNetworkCallback = null
+            }.isSuccess
+            if (registered) return
             usesPlatformBestUnderlyingNetwork = false
-            seedUnderlyingNetworks(connectivityManager)
-        } else if (!usesPlatformBestUnderlyingNetwork) {
-            mergeUnderlyingNetworkSnapshot(connectivityManager)
         }
-        if (!callbackRegistered || !usesPlatformBestUnderlyingNetwork) {
-            applyUnderlyingNetwork(
-                network = preferredUnderlyingNetwork(),
-                triggerVerification = false
-            )
+
+        fun registerRegularCallback(): Boolean =
+            runCatching {
+                connectivityManager.registerNetworkCallback(request, callback)
+            }.isSuccess
+
+        fun publishSnapshot(registered: Boolean, verify: Boolean) {
+            try {
+                if (registered) mergeUnderlyingNetworkSnapshot(connectivityManager)
+                else seedUnderlyingNetworks(connectivityManager)
+            } catch (error: RuntimeException) {
+                Log.w("G2RayVpnService", "Unable to read the underlying network snapshot", error)
+                return
+            } finally {
+                mergingInitialSnapshot = false
+                synchronized(availableUnderlyingNetworks) { lostUnderlyingNetworks.clear() }
+            }
+            applyUnderlyingNetwork(preferredUnderlyingNetwork(), triggerVerification = verify)
+        }
+
+        val registered = registerRegularCallback()
+        publishSnapshot(registered, verify = false)
+        if (!registered) {
+            // The first snapshot can be empty when Android is offline.
+            // Poll only until a callback is registered, or this capture ends.
+            networkMonitorRetryJob = scope.launch {
+                while (isActive) {
+                    delay(5_000)
+                    synchronized(this@G2RayVpnService) {
+                        if (destroyed || underlyingNetworkCallback !== callback) return@launch
+                        mergingInitialSnapshot = true
+                        // Do not merge stale candidates from the previous poll.
+                        synchronized(availableUnderlyingNetworks) { availableUnderlyingNetworks.clear() }
+                        val retryRegistered = registerRegularCallback()
+                        publishSnapshot(retryRegistered, verify = true)
+                        if (retryRegistered) {
+                            networkMonitorRetryJob = null
+                            return@launch
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3142,28 +3371,30 @@ class G2RayVpnService : VpnService() {
         )
     }
 
+    private fun applyUnderlyingNetwork(network: Network?, triggerVerification: Boolean) =
+        applyUnderlyingNetwork(network, triggerVerification, linkChanged = false)
+
     @Synchronized
-    private fun applyUnderlyingNetwork(network: Network?, triggerVerification: Boolean) {
+    private fun applyUnderlyingNetwork(network: Network?, triggerVerification: Boolean, linkChanged: Boolean) {
         if (destroyed) return
         val previous = underlyingNetwork
         val wasWaiting = waitingForUnderlyingNetwork
-        if (previous == network) {
+        if (previous == network && !linkChanged) {
             waitingForUnderlyingNetwork = network == null
             SocketProtector.updateUnderlyingNetwork(network)
             return
         }
 
         underlyingNetwork = network
+        if (previous != network) underlyingLinkSnapshot = null
         waitingForUnderlyingNetwork = network == null
-        SocketProtector.updateUnderlyingNetwork(network)
+        SocketProtector.updateUnderlyingNetwork(network, linkChanged)
         // Socket errors are generation-scoped. Clearing here can erase a
         // replacement network's first real failure after it is published.
-        if (previous != network) {
-            // Serialized transition verification resets probe connections on
-            // the new network. A separate reset job could retire a newer client.
-            synchronized(sessionProfileHealth) {
-                sessionProfileHealth.clear()
-            }
+        // Serialized transition verification resets probe connections on
+        // the changed link. A separate reset job could retire a newer client.
+        synchronized(sessionProfileHealth) {
+            sessionProfileHealth.clear()
         }
         if (triggerVerification) {
             underlyingNetworkGeneration.incrementAndGet()
@@ -3185,14 +3416,16 @@ class G2RayVpnService : VpnService() {
                 }
             }
         }
-        val underlyingNetworksAccepted = runCatching {
-            setUnderlyingNetworks(network?.let { arrayOf(it) } ?: emptyArray())
-        }.getOrElse { error ->
-            Log.w("G2RayVpnService", "Could not publish the selected underlying network", error)
-            false
-        }
-        if (!underlyingNetworksAccepted) {
-            Log.w("G2RayVpnService", "Android rejected the selected underlying network metadata")
+        if (previous != network) {
+            val underlyingNetworksAccepted = runCatching {
+                setUnderlyingNetworks(network?.let { arrayOf(it) } ?: emptyArray())
+            }.getOrElse { error ->
+                Log.w("G2RayVpnService", "Could not publish the selected underlying network", error)
+                false
+            }
+            if (!underlyingNetworksAccepted) {
+                Log.w("G2RayVpnService", "Android rejected the selected underlying network metadata")
+            }
         }
 
         // Keep wake sockets bound while an error guard is held, but do not
@@ -3288,13 +3521,17 @@ class G2RayVpnService : VpnService() {
         }
     }
 
+    @Synchronized
     private fun unregisterUnderlyingNetworkMonitor() {
         val callback = underlyingNetworkCallback
         underlyingNetworkCallback = null
+        networkMonitorRetryJob?.cancel()
+        networkMonitorRetryJob = null
         usesPlatformBestUnderlyingNetwork = false
         networkHandoffJob?.cancel()
         networkHandoffJob = null
         underlyingNetwork = null
+        underlyingLinkSnapshot = null
         synchronized(availableUnderlyingNetworks) {
             availableUnderlyingNetworks.clear()
             lostUnderlyingNetworks.clear()

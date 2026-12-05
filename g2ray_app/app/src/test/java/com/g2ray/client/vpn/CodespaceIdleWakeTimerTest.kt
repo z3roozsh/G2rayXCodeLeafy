@@ -1,0 +1,122 @@
+package com.g2ray.client.vpn
+
+import com.g2ray.client.network.GitHubCodespaceResponse
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CodespaceIdleWakeTimerTest {
+    private val target = IdleWakeTarget(1, "account", "fixture-space")
+    private val initialStatus = GitHubCodespaceResponse(
+        name = target.codespaceName,
+        state = "Available",
+        last_used_at = "2030-01-01T03:30:00.123+03:30",
+        idle_timeout_minutes = 89
+    )
+    private val wallMs = 1_893_456_000_000L
+    private val elapsedMs = 12_000L
+    private val minuteMs = 60_000L
+    private val due = elapsedMs + 89 * minuteMs
+
+    private fun timer() = CodespaceIdleWakeTimer().apply {
+        observe(target, initialStatus, wallMs, elapsedMs)
+    }
+
+    @Test
+    fun estimatesTheWindowUsingElapsedTimeAndClaimsItOnlyOnce() {
+        val timer = timer()
+        assertFalse(timer.claimIfNear(target, due - 5 * minuteMs - 1))
+        assertTrue(timer.claimIfNear(target, due - 5 * minuteMs))
+        assertFalse(timer.claimIfNear(target, due))
+        assertTrue(timer().claimIfNear(target, due + 5 * minuteMs))
+        assertFalse(timer().claimIfNear(target, due + 5 * minuteMs + 1))
+    }
+
+    @Test
+    fun healthyTunnelCanRefreshOnceAndNewActivityMovesTheWindow() {
+        val timer = timer()
+        assertFalse(timer.beginObservation(target, due - 1))
+        assertTrue(timer.needsRefresh(due))
+        assertTrue(timer.beginObservation(target, due))
+        timer.observe(target, initialStatus, wallMs + 89 * minuteMs, due)
+        assertFalse(timer.needsRefresh(due))
+        assertFalse(timer.beginObservation(target, due + 5 * minuteMs))
+
+        val newActivity = initialStatus.copy(last_used_at = "2030-01-01T00:10:00Z")
+        timer.observe(target, newActivity, wallMs + 89 * minuteMs, due)
+        assertFalse(timer.claimIfNear(target, due))
+        assertTrue(timer.claimIfNear(target, due + 10 * minuteMs))
+    }
+
+    @Test
+    fun sameOrOlderEvidenceDoesNotMoveOrRearmAConsumedWindow() {
+        val timer = timer()
+        timer.observe(target, initialStatus, wallMs + 60 * minuteMs, elapsedMs)
+        assertFalse(timer.isNear(due - 60 * minuteMs))
+        assertTrue(timer.claimIfNear(target, due))
+        timer.observe(target, initialStatus, wallMs + 89 * minuteMs, due)
+        timer.observe(target, initialStatus.copy(last_used_at = "2029-12-31T23:59:00Z"), wallMs + 89 * minuteMs, due)
+        assertFalse(timer.claimIfNear(target, due))
+    }
+
+    @Test
+    fun anotherAccountOrTunnelGenerationCannotUseTheEstimate() {
+        val timer = timer()
+        assertFalse(timer.claimIfNear(target.copy(codespaceName = "elsewhere"), due))
+        assertFalse(timer.claimIfNear(target.copy(accountId = "another-account"), due))
+        val nextTunnel = target.copy(lifecycleToken = 2)
+        assertFalse(timer.claimIfNear(nextTunnel, due))
+        assertTrue(timer.beginObservation(nextTunnel, due))
+        assertFalse(timer.claimIfNear(target, due))
+    }
+
+    @Test
+    fun failedProbeStatusReadsAreThrottledWithinTheUnclaimedWindow() {
+        val timer = timer()
+        assertFalse(timer.beginFailureStatusCheck(target, due - 5 * minuteMs - 1))
+        assertFalse(timer.beginFailureStatusCheck(target.copy(accountId = "other"), due))
+        assertTrue(timer.beginFailureStatusCheck(target, due))
+        assertFalse(timer.beginFailureStatusCheck(target, due + 14_999L))
+        assertTrue(timer.beginFailureStatusCheck(target, due + 15_000L))
+        assertTrue(timer.claimIfNear(target, due + 15_000L))
+        assertFalse(timer.beginFailureStatusCheck(target, due + 30_000L))
+    }
+
+    @Test
+    fun onlyMatchingNonPendingStoppedStatusCanAccelerateRecovery() {
+        val timer = timer()
+        assertTrue(timer.beginFailureStatusCheck(target, due))
+        val stopped = initialStatus.copy(state = "Shutdown")
+        assertTrue(timer.confirmsShutdown(target, stopped, due))
+        assertTrue(timer.confirmsShutdown(target, stopped.copy(state = " stopped "), due))
+        assertFalse(timer.confirmsShutdown(target, null, due))
+        assertFalse(timer.confirmsShutdown(target, stopped.copy(name = "unrelated"), due))
+        assertFalse(timer.confirmsShutdown(target, stopped.copy(pending_operation = true), due))
+        assertFalse(timer.confirmsShutdown(target, initialStatus, due))
+        assertFalse(timer.confirmsShutdown(target, stopped.copy(state = "ShuttingDown"), due))
+        assertFalse(timer.confirmsShutdown(target.copy(lifecycleToken = 2), stopped, due))
+        assertFalse(timer.confirmsShutdown(target, stopped, due + 5 * minuteMs + 1))
+        timer.observe(target, initialStatus.copy(last_used_at = "2030-01-01T00:10:00Z"),
+            wallMs + 89 * minuteMs, due)
+        assertFalse(timer.confirmsShutdown(target, stopped, due))
+        assertTrue(timer.beginFailureStatusCheck(target, due + 10 * minuteMs))
+    }
+
+    @Test
+    fun missingMismatchedAndInvalidMetadataDoesNotArmWake() {
+        for (status in listOf(
+            initialStatus.copy(name = null),
+            initialStatus.copy(state = "Shutdown"),
+            initialStatus.copy(pending_operation = true),
+            initialStatus.copy(idle_timeout_minutes = 241),
+            initialStatus.copy(idle_timeout_minutes = null),
+            initialStatus.copy(last_used_at = "2030-02-30T00:00:00Z"),
+            initialStatus.copy(last_used_at = "2030-01-01T00:01:00Z")
+        )) {
+            val timer = CodespaceIdleWakeTimer()
+            assertTrue(timer.beginObservation(target, elapsedMs))
+            timer.observe(target, status, wallMs, elapsedMs)
+            assertFalse(timer.claimIfNear(target, due))
+        }
+    }
+}

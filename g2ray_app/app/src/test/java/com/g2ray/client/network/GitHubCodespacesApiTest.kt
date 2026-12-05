@@ -4,14 +4,45 @@ import com.g2ray.client.model.CodespaceWakeMode
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import okhttp3.Headers.Companion.headersOf
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
 
 class GitHubCodespacesApiTest {
+    @Test
+    fun malformedStatusDoesNotReportReadinessOrRequestStart() = runTest {
+        for (document in listOf(
+            GitHubCodespaceResponse(name = "other-space", state = "Available"),
+            GitHubCodespaceResponse(name = "demo", state = " ")
+        )) {
+            val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(document))))
+            val result = GitHubCodespaceCoordinator(api, nowMs = { 0L }).ensureAvailable("demo", "token")
+            assertTrue(result is GitHubCodespaceOutcome.Failed && result.controlPlaneUnavailable)
+            assertEquals(1, api.getCalls)
+            assertEquals(0, api.startCalls)
+        }
+    }
+
+    @Test
+    fun mismatchedStartReplyIsReconciledAgainstRequestedCodespace() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")),
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
+        )), ArrayDeque(listOf(
+            Response.success(GitHubCodespaceResponse(name = "other-space", state = "Available"))
+        )))
+        val result = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+            .ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Ready
+        assertEquals("demo", result.response.name)
+        assertEquals(2, api.getCalls)
+        assertEquals(1, api.startCalls)
+    }
+
     @Test
     fun deletedArchivedAndFailedCodespacesDoNotRetryForever() = runTest {
         for (state in listOf("Deleted", "Archived", "Failed")) {
@@ -31,6 +62,19 @@ class GitHubCodespacesApiTest {
             .ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Failed
         assertTrue(result.retryAllowed)
         assertEquals(180_000L, result.retryAfterMs)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    fun datedRetryAfterOnStatusServerFailureIsPreservedWithoutPolling() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(error(503, "Try later", mapOf(
+            "Retry-After" to "Tue, 01 Jan 2030 00:01:30 GMT"
+        )))))
+        val result = GitHubCodespaceCoordinator(api, nowMs = { 0L }, nowEpochMs = { 1_893_456_000_500L })
+            .ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Failed
+        assertTrue(result.retryAllowed)
+        assertEquals(89_500L, result.retryAfterMs)
         assertEquals(1, api.getCalls)
         assertEquals(0, api.startCalls)
     }
@@ -112,12 +156,15 @@ class GitHubCodespacesApiTest {
         var getCallsAtFirstStart: Int? = null
         var startIOException: java.io.IOException? = null
         var cancelBeforeStartIOException = false
+        var statusDelayMs = 0L
+        var startDelayMs = 0L
 
         override suspend fun getCodespace(
             codespaceName: String,
             authorization: String
         ): Response<GitHubCodespaceResponse> {
             getCalls++
+            if (statusDelayMs > 0) kotlinx.coroutines.delay(statusDelayMs)
             return getResponses.removeFirst()
         }
 
@@ -127,6 +174,7 @@ class GitHubCodespacesApiTest {
         ): Response<GitHubCodespaceResponse> {
             startCalls++
             if (getCallsAtFirstStart == null) getCallsAtFirstStart = getCalls
+            if (startDelayMs > 0) kotlinx.coroutines.delay(startDelayMs)
             if (cancelBeforeStartIOException) kotlinx.coroutines.currentCoroutineContext().cancel()
             startIOException?.let { throw it }
             return startResponses.removeFirst()
@@ -143,6 +191,144 @@ class GitHubCodespacesApiTest {
         val outcome = coordinator.ensureAvailable("demo", "token")
 
         assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun idlePriorityStatusDoesNotBlockNormalRecoveryOnSlowGitHub() = runTest {
+        val api = FakeGitHubApi(ArrayDeque()).apply { statusDelayMs = 12_000L }
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { testScheduler.currentTime })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true)
+
+        assertTrue((outcome as GitHubCodespaceOutcome.TimedOut).idlePreflightOnly)
+        assertEquals(3_000L, testScheduler.currentTime)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    fun idleMetadataRateLimitBlocksWakeUntilItsDeadlineWithoutBlockingAnotherCredential() = runTest {
+        var elapsed = 0L
+        val api = FakeGitHubApi(ArrayDeque(listOf(
+            error(429, "Rate limited", mapOf("Retry-After" to "12")),
+            Response.success(GitHubCodespaceResponse(name = "other", state = "Available")),
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
+        )))
+        val coordinator = GitHubCodespaceCoordinator(api, nowMs = { elapsed })
+
+        assertNull(coordinator.readIdleStatus("demo", "token"))
+        elapsed = 2_000L
+        val deferred = coordinator.ensureAvailable("demo", "token", prioritizeIdleWake = true) as GitHubCodespaceOutcome.Failed
+        assertEquals(10_000L, deferred.retryAfterMs)
+        assertTrue(deferred.retryAllowed)
+        assertEquals(1, api.getCalls)
+        assertTrue(coordinator.ensureAvailable("other", "different-token") is GitHubCodespaceOutcome.Ready)
+        elapsed = 12_000L
+        assertTrue(coordinator.ensureAvailable("demo", "token") is GitHubCodespaceOutcome.Ready)
+        assertEquals(3, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    fun idleMetadataReadCannotBypassCooldownLearnedDuringNormalWake() = runTest {
+        var elapsed = 0L
+        val api = FakeGitHubApi(ArrayDeque(listOf(
+            error(503, "Try later", mapOf("Retry-After" to "12")),
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
+        )))
+        val coordinator = GitHubCodespaceCoordinator(api, nowMs = { elapsed })
+
+        val failed = coordinator.ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Failed
+        assertEquals(12_000L, failed.retryAfterMs)
+        elapsed = 11_999L
+        assertNull(coordinator.readIdleStatus("demo", "token"))
+        assertEquals(1, api.getCalls)
+        elapsed = 12_000L
+        assertEquals("demo", coordinator.readIdleStatus("demo", "token")?.name)
+        assertEquals(2, api.getCalls)
+    }
+
+    @Test
+    fun successfulIdleMetadataReadCanSpendTheLastRequestInTheRateWindow() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(
+            GitHubCodespaceResponse(name = "demo", state = "Available"),
+            headersOf("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1012")
+        ))))
+        val coordinator = GitHubCodespaceCoordinator(api, nowMs = { 0L }, nowEpochMs = { 1_000_000L })
+
+        assertEquals("demo", coordinator.readIdleStatus("demo", "token")?.name)
+        val deferred = coordinator.ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Failed
+        assertEquals(12_000L, deferred.retryAfterMs)
+        assertTrue(deferred.retryAllowed)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun idleWakeDeadlineDuringStartIsNotAReadOnlyTimeout() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown"))
+        ))).apply { startDelayMs = 10_000L }
+        val github = GitHubCodespaceCoordinator(api, nowMs = { testScheduler.currentTime })
+        val wake = CodespaceWakeCoordinator(
+            workerWake = { _, _ -> error("Direct mode does not call the Worker") },
+            githubWake = { request, progress ->
+                github.ensureAvailable(
+                    request.codespaceName, request.token, request.maxWaitMs,
+                    prioritizeIdleWake = request.prioritizeIdleWake, onProgress = progress
+                )
+            },
+            nowMs = { testScheduler.currentTime }
+        )
+        val outcome = wake.ensureReady(
+            CodespaceWakeRequest(CodespaceWakeMode.GITHUB_DIRECT, "demo", githubToken = "token"),
+            maxWaitMs = 5_000L,
+            prioritizeIdleWake = true
+        ) as CodespaceWakeOutcome.TimedOut
+
+        assertEquals(false, outcome.idlePreflightOnly)
+        assertEquals(5_000L, testScheduler.currentTime)
+        assertEquals(1, api.getCalls)
+        assertEquals(1, api.startCalls)
+    }
+
+    @Test
+    fun idlePriorityLeavesAnAvailableHostRunning() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
+        )))
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true) as GitHubCodespaceOutcome.Ready
+
+        assertTrue(outcome.alreadyAvailable)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    fun idlePriorityOnlyStartsAfterMatchingStoppedStatus() = runTest {
+        val api = FakeGitHubApi(
+            ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")))),
+            ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))))
+        )
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true) as GitHubCodespaceOutcome.Ready
+
+        assertEquals(false, outcome.alreadyAvailable)
+        assertEquals(1, api.getCallsAtFirstStart)
+        assertEquals(1, api.startCalls)
+    }
+
+    @Test
+    fun idlePriorityRejectsUnidentifiedStoppedStatusWithoutStarting() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(state = "Shutdown")))))
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true)
+
+        assertTrue(outcome is GitHubCodespaceOutcome.Failed)
         assertEquals(1, api.getCalls)
         assertEquals(0, api.startCalls)
     }
@@ -307,6 +493,7 @@ class GitHubCodespacesApiTest {
     @Test
     fun shutdownCodespaceStartsOnceThenPollsUntilAvailable() = runTest {
         var elapsed = 0L
+        val pollDelays = mutableListOf<Long>()
         val api = FakeGitHubApi(
             getResponses = ArrayDeque(
                 listOf(
@@ -322,13 +509,77 @@ class GitHubCodespacesApiTest {
         val coordinator = GitHubCodespaceCoordinator(
             api,
             nowMs = { elapsed },
-            sleep = { elapsed += it }
+            sleep = { pollDelays += it; elapsed += it }
         )
 
         val outcome = coordinator.ensureAvailable("demo", "token")
 
         assertTrue(outcome is GitHubCodespaceOutcome.Ready)
         assertEquals(3, api.getCalls)
+        assertEquals(1, api.startCalls)
+        assertEquals(listOf(1_000L, 2_000L), pollDelays)
+        assertEquals(3_000L, elapsed)
+    }
+
+    @Test
+    fun nonReadyStartResponsesRespectRetryAfterBeforePolling() = runTest {
+        val startResponses = listOf(
+            Response.success(GitHubCodespaceResponse(state = "Starting"), headersOf("Retry-After", "12")),
+            error(409, "Already transitioning", mapOf("Retry-After" to "12"))
+        )
+        for (startResponse in startResponses) {
+            var elapsed = 0L
+            val api = FakeGitHubApi(
+                ArrayDeque(listOf(
+                    Response.success(GitHubCodespaceResponse(state = "Shutdown")),
+                    Response.success(GitHubCodespaceResponse(state = "Available"))
+                )),
+                ArrayDeque(listOf(startResponse))
+            )
+            val outcome = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+                .ensureAvailable("demo", "token")
+
+            assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+            assertEquals(12_000L, elapsed)
+            assertEquals(2, api.getCalls)
+            assertEquals(1, api.startCalls)
+        }
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun acceptedStartPreservesDatedRetryAfterAcrossWakeDeadline() = runTest {
+        val api = FakeGitHubApi(
+            ArrayDeque(listOf(
+                Response.success(GitHubCodespaceResponse(state = "Shutdown")),
+                Response.success(GitHubCodespaceResponse(state = "Available"))
+            )),
+            ArrayDeque(listOf(Response.success(
+                GitHubCodespaceResponse(state = "Starting"),
+                headersOf("Retry-After", "Tue, 01 Jan 2030 00:01:30 GMT")
+            )))
+        )
+        val github = GitHubCodespaceCoordinator(
+            api,
+            nowMs = { testScheduler.currentTime },
+            nowEpochMs = { 1_893_456_000_000L + testScheduler.currentTime }
+        )
+        val coordinator = CodespaceWakeCoordinator(
+            workerWake = { _, _ -> error("Worker must not be used in direct mode") },
+            githubWake = { request, progress ->
+                github.ensureAvailable("demo", "token", maxWaitMs = request.maxWaitMs, onProgress = progress)
+            },
+            nowMs = { testScheduler.currentTime }
+        )
+        val outcome = coordinator.ensureReady(
+            CodespaceWakeRequest(CodespaceWakeMode.GITHUB_DIRECT, "demo", githubToken = "token"),
+            maxWaitMs = 5_000L
+        ) as CodespaceWakeOutcome.TimedOut
+
+        assertEquals(5_000L, testScheduler.currentTime)
+        assertEquals(85_000L, outcome.retryAfterMs)
+        assertNull(github.readIdleStatus("demo", "token"))
+        assertEquals(1, api.getCalls)
         assertEquals(1, api.startCalls)
     }
 
@@ -359,6 +610,25 @@ class GitHubCodespacesApiTest {
         val outcome = coordinator.ensureAvailable("demo", "token")
 
         assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+        assertEquals(3, api.getCalls)
+        assertEquals(1, api.startCalls)
+    }
+
+    @Test
+    fun retryNowAfterAnUncertainStartOnlyRepeatsStatusChecks() = runTest {
+        val api = FakeGitHubApi(
+            ArrayDeque(listOf(
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")),
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")),
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
+            )),
+            ArrayDeque(listOf(error(503, "Try again", mapOf("Retry-After" to "0"))))
+        )
+        var elapsed = 0L
+        val result = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true)
+
+        assertTrue(result is GitHubCodespaceOutcome.Ready)
         assertEquals(3, api.getCalls)
         assertEquals(1, api.startCalls)
     }

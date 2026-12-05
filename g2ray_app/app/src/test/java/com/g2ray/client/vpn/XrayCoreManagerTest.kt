@@ -304,6 +304,29 @@ class XrayCoreManagerTest {
     }
 
     @Test
+    fun failedStopReplyReleasesOwnershipOnlyIfTheCoreActuallyStopped() = runTest {
+        for (keepsRunning in listOf(false, true)) {
+            val bridge = FakeXrayBridge(available = true).apply {
+                stopLeavesCoreRunning = keepsRunning
+                stopReply = XrayCallResult(false, "native stop reply failed")
+            }
+            val manager = XrayCoreManager(
+                bridge = bridge,
+                runningRouteProbe = FakeRunningRouteProbe(success = true),
+                portAllocator = { 19090 },
+                localSocksListenerProbe = LocalSocksListenerProbe { true },
+                stopWaitTimeoutMs = 30L
+            )
+            manager.start(sampleProfile(), tunFd = 42, datDir = "/tmp") { true }
+            manager.stop()
+            assertEquals(if (keepsRunning) TunnelCoreState.Error else TunnelCoreState.Disconnected, manager.state.value)
+            assertEquals(if (keepsRunning) "native stop reply failed" else null, manager.lastError.value)
+            val probe = manager.measureDelayQuickBatch(listOf(sampleProfile()), "/tmp")
+            assertEquals(keepsRunning, probe?.single()?.error?.contains("native runtime") == true)
+        }
+    }
+
+    @Test
     fun stop_coreThatStaysRunningDoesNotClaimDisconnected() = runTest {
         val bridge = FakeXrayBridge(available = true).apply {
             stopLeavesCoreRunning = true
@@ -1090,6 +1113,7 @@ class XrayCoreManagerTest {
         var runResults = mutableListOf<XrayCallResult>()
         var nativeRunning = true
         var stopLeavesCoreRunning = false
+        var stopReply = XrayCallResult(success = true, error = null)
         var stateQueryFailures = 0
         var dialerProtected = false
         var listenerProtected = false
@@ -1177,7 +1201,7 @@ class XrayCoreManagerTest {
             if (!stopLeavesCoreRunning) {
                 nativeRunning = false
             }
-            return XrayCallResult(success = true, error = null)
+            return stopReply
         }
 
         override fun getState(): Boolean {
