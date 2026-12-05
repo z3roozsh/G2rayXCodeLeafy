@@ -122,6 +122,7 @@ class GitHubMobileUpdatesTest {
         val status = (updater.check(name, "fixture") as MobileVersionResult.Checked).status
         assertEquals("2030-01-01T00:00:00Z", status.checkoutConfirmedAt)
         assertTrue(checkoutLabel(status).startsWith("Codespace confirmed"))
+        assertTrue(checkoutLabel(status.copy(checkout = clean.copy(behind = 1))).startsWith("Codespace confirmed"))
         api.receipts = api.receipts.dropLast(1)
         assertNull((updater.check(name, "fixture") as MobileVersionResult.Checked).status.checkoutConfirmedAt)
     }

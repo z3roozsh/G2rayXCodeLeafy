@@ -233,15 +233,15 @@ accepted request means queued, not applied; check Actions and refresh Versions.
    timeout. While the Codespace is running, enable checkout updates:
 
    ```bash
-   bash scripts/mobile-update.sh enable
-   bash scripts/mobile-update.sh status
+   bash g2ray.sh --mobile-update enable
+   bash g2ray.sh --mobile-update status
    ```
 
    The existing supervisor checks the enrolled origin's `main` at its normal
    minute-scale interval. It only pulls a clean `main` with a fast-forward, and
    it does not start a stopped Codespace, alter the UUID or config, restart
    Xray, or add keep-alive traffic. To turn it off, use
-   `bash scripts/mobile-update.sh disable`. A private commit comment records
+   `bash g2ray.sh --mobile-update disable`. A private commit comment records
    only the confirmed SHA and a hash of the Codespace identity. The receipt
    describes the checkout at that time, not a live process. Check the actual installed Xray
    version separately in server diagnostics; an image update needs a planned

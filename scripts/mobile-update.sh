@@ -18,6 +18,16 @@ git_here() {
     git -C "$ROOT" -c core.hooksPath=/dev/null -c submodule.recurse=false "$@"
 }
 
+git_origin() {
+    local limit=$1
+    shift
+    local -a config=()
+    if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && command -v gh >/dev/null; then
+        config=(-c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential')
+    fi
+    GH_PROMPT_DISABLED=1 timeout --kill-after=2 "$limit" git -C "$ROOT" "${config[@]}" "$@"
+}
+
 origin_repo() {
     local url
     url=$(git -C "${1:-$ROOT}" config --get-all remote.origin.url) || return 1
@@ -49,6 +59,8 @@ case "${1:-}" in
     enable)
         repo=$(origin_repo) || fail "Expected one HTTPS GitHub project origin."
         require_clean_main
+        git_origin 8 ls-remote --exit-code origin refs/heads/main >/dev/null 2>&1 ||
+            fail "The private origin is not readable noninteractively; check the Codespace's GitHub access."
         umask 077
         mkdir -p -- "$DATA_DIR"
         temp=$(mktemp "$DATA_DIR/mobile-update-origin.XXXXXX")
@@ -78,14 +90,14 @@ case "${1:-}" in
         flock -n 9 || exit 0
         require_clean_main
         before=$(git_here rev-parse --verify HEAD)
-        remote_ref=$(timeout --kill-after=2 8 git -C "$ROOT" ls-remote --exit-code origin refs/heads/main)
+        remote_ref=$(git_origin 8 ls-remote --exit-code origin refs/heads/main)
         IFS=$'\t' read -r target ref <<< "$remote_ref"
         [[ "$target" =~ $SHA_PATTERN && "$ref" == refs/heads/main ]] || fail "Invalid remote revision."
         if [[ "$before" == "$target" ]]; then
             printf 'checkout=%s\n' "$before"
             exit 0
         fi
-        timeout --kill-after=2 15 git -C "$ROOT" fetch --quiet --no-tags --no-recurse-submodules origin refs/heads/main
+        git_origin 15 fetch --quiet --no-tags --no-recurse-submodules origin refs/heads/main
         [[ "$(git_here rev-parse --verify FETCH_HEAD)" == "$target" ]] || fail "Remote branch moved; retry later."
         require_safe_update "$before" "$target"
         require_clean_main

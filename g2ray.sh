@@ -3728,6 +3728,17 @@ self_heal_once() {
     fi
 }
 
+run_mobile_checkout() {
+    local shared_token
+    if [[ -z "${GH_TOKEN:-}" && -z "${GITHUB_TOKEN:-}" ]]; then
+        shared_token=$(codespace_shared_github_token 2>/dev/null || true)
+        if [[ -n "$shared_token" ]]; then
+            local -x GH_TOKEN="$shared_token"
+        fi
+    fi
+    G2RAY_DATA_DIR="$DATA_DIR" bash "$BASE_DIR/scripts/mobile-update.sh" "$@"
+}
+
 publish_mobile_checkout_receipt() {
     local repo=$1 checked=$2 identity=$3 body response exists receipt
     body="g2ray-checkout-v1 $identity $checked"
@@ -3779,8 +3790,9 @@ _background_tasks() {
             exit 0
         fi
         if [[ "$G2RAY_CODESPACES_HOST" == 1 && -f "$DATA_DIR/mobile-update-origin" && -r "$BASE_DIR/scripts/mobile-update.sh" ]]; then
-            mobile_update=$(G2RAY_DATA_DIR="$DATA_DIR" bash "$BASE_DIR/scripts/mobile-update.sh" pull 2>/dev/null)
-            if [[ "$mobile_update" =~ ^(updated|checkout)=([0-9a-f]{40})$ ]] && valid_codespace_name "$CODESPACE_NAME"; then
+            mobile_update=$(run_mobile_checkout pull 2>/dev/null)
+            if [[ "$mobile_update" =~ ^(updated|checkout)=([0-9a-f]{40})$ &&
+                "$CODESPACE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,127}$ && "$CODESPACE_NAME" != unknown-codespace ]]; then
                 mobile_sha="${mobile_update#*=}"
                 if [[ "$mobile_update" == updated=* ]]; then
                     log_event INFO "mobile_update $mobile_update action=checkout_only"
@@ -7328,6 +7340,13 @@ show_server_exit_location() {
 
 if [[ "${G2RAY_SOURCE_ONLY:-}" == "1" ]]; then
     return 0 2>/dev/null || exit 0
+fi
+
+if [[ "${1:-}" == "--mobile-update" ]]; then
+    case "${2:-}" in
+        enable|disable|status|pull) run_mobile_checkout "$2"; exit $? ;;
+        *) printf '%s\n' 'Usage: bash g2ray.sh --mobile-update {enable|disable|status|pull}' >&2; exit 2 ;;
+    esac
 fi
 
 if [[ "${1:-}" == "--background-watchdog" ]]; then

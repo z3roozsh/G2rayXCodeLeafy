@@ -226,10 +226,11 @@ internal fun checkoutLabel(status: MobileVersionStatus): String {
     if (workspace?.has_uncommitted_changes == true || workspace?.has_unpushed_changes == true ||
         (workspace?.ahead ?: 0) > 0
     ) return "Local changes or unpushed commits; automatic pull blocked."
+    status.checkoutConfirmedAt?.let {
+        return "Codespace confirmed ${status.repositoryHead.take(12)} at $it."
+    }
     if (workspace?.behind != null && workspace.behind > 0) {
         return "GitHub reports the checkout is ${workspace.behind} commit(s) behind its repository."
     }
-    return status.checkoutConfirmedAt?.let {
-        "Codespace confirmed ${status.repositoryHead.take(12)} at $it."
-    } ?: "Checkout version not confirmed. GitHub's ahead/behind count may be stale."
+    return "Checkout version not confirmed. GitHub's ahead/behind count may be stale."
 }
