@@ -913,7 +913,9 @@ class XrayCoreManager : TunnelCore {
                     dpiCompatibilityEnabled = dpiCompatibilityEnabled,
                     tunFd = tunFd.takeIf { engine == ActiveVpnEngine.XrayNative },
                     fallbackProfiles = fallbackProfiles,
-                    routingPolicy = routingPolicy
+                    routingPolicy = routingPolicy,
+                    // invoke(runXrayFromJson) does not have a data-directory field.
+                    assetDirectory = datDir.takeIf { RoutingGeoData.isRequired(routingPolicy) }
                 )
                 val request = bridge.newRunFromJsonRequest(datDir, configJson)
                 val nativeStartedAt = SystemClock.elapsedRealtime()

@@ -106,6 +106,11 @@ class RoutingRulesTest {
             assertEquals("bittorrent", nativeRules.getJSONObject(8).getJSONArray("protocol").getString(0))
             assertEquals("block", nativeRules.getJSONObject(9).getString("outboundTag"))
             assertEquals("443", nativeRules.getJSONObject(10).getString("port"))
+            val runtime = JSONObject(XrayConfigBuilder.buildVpnConfig(
+                profile, engine = engine, tunFd = 17, assetDirectory = "/app/private/routing"
+            )).getJSONObject("env")
+            assertEquals("17", runtime.getString("xray.tun.fd"))
+            assertEquals("/app/private/routing", runtime.getString("xray.location.asset"))
             System.getProperty("g2ray.configFixtureDir")?.let {
                 File(it, "routing").apply { mkdirs() }.resolve("custom-${engine.name.lowercase()}.json").writeText(config)
             }
@@ -118,6 +123,8 @@ class RoutingRulesTest {
         val policy = RoutingPolicy(customRules = RoutingRules.parse(input))
         assertEquals(filesDir.absolutePath, RoutingGeoData.prepare(filesDir, policy) { error("Unused asset") })
         val active = policy.copy(customRulesEnabled = true)
+        assertFalse(RoutingGeoData.isRequired(policy))
+        assertTrue(RoutingGeoData.isRequired(active))
         val target = File(RoutingGeoData.prepare(filesDir, active) { packaged.resolve(it).inputStream() })
         assertEquals(44_274L, target.resolve("geoip.dat").length())
         assertEquals(37_555L, target.resolve("geosite.dat").length())

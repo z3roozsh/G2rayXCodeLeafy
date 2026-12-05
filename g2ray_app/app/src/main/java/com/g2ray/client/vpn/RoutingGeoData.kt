@@ -15,12 +15,18 @@ internal object RoutingGeoData {
     fun prepare(context: Context, policy: RoutingPolicy): String =
         prepare(context.filesDir, policy) { context.assets.open(it) }
 
-    internal fun prepare(filesDir: File, policy: RoutingPolicy, openAsset: (String) -> InputStream): String {
+    fun isRequired(policy: RoutingPolicy): Boolean = requiredAssets(policy).isNotEmpty()
+
+    private fun requiredAssets(policy: RoutingPolicy): List<Asset> {
         val rules = policy.activeRules
-        val needed = buildList {
+        return buildList {
             if (rules.any { rule -> rule.ip.any { it.startsWith("geoip:") } }) add(geoip)
             if (rules.any { rule -> rule.domains.any { it.startsWith("geosite:") } }) add(geosite)
         }
+    }
+
+    internal fun prepare(filesDir: File, policy: RoutingPolicy, openAsset: (String) -> InputStream): String {
+        val needed = requiredAssets(policy)
         if (needed.isEmpty()) return filesDir.absolutePath
 
         val dir = File(filesDir, "$ASSET_DIR-${geoip.sha256.take(8)}-${geosite.sha256.take(8)}")

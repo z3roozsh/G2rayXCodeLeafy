@@ -81,7 +81,8 @@ object XrayConfigBuilder {
         dpiCompatibilityEnabled: Boolean = false,
         tunFd: Int? = null,
         fallbackProfiles: List<G2RayProfile> = emptyList(),
-        routingPolicy: RoutingPolicy = RoutingPolicy()
+        routingPolicy: RoutingPolicy = RoutingPolicy(),
+        assetDirectory: String? = null
     ): String {
         require(healthSocksPort in 1..65535) { "Health SOCKS port must be valid" }
         val root = JSONObject()
@@ -98,9 +99,12 @@ object XrayConfigBuilder {
         // Xray deserializes the root env object as map[string]string. Keep the
         // descriptor textual here; a JSON number makes native-TUN startup fail
         // before the Android fd can be opened.
-        tunFd?.takeIf { it >= 0 }?.let { fd ->
-            root.put("env", JSONObject().put("xray.tun.fd", fd.toString()))
+        val environment = JSONObject().apply {
+            tunFd?.takeIf { it >= 0 }?.let { put("xray.tun.fd", it.toString()) }
+            // The pinned core applies its config environment before loading rules.
+            assetDirectory?.let { put("xray.location.asset", it) }
         }
+        if (environment.length() > 0) root.put("env", environment)
         if (fakeDnsEnabled) {
             // Xray's root schema uses camel-case `fakeDns`; the DNS server and
             // sniffing protocol tokens below intentionally remain `fakedns`.
