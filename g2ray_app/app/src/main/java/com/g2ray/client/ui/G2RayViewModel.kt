@@ -16,6 +16,11 @@ import com.g2ray.client.network.CodespaceWakePhase
 import com.g2ray.client.network.CodespaceWakeRequest
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubNetwork
+import com.g2ray.client.network.GitHubMobileUpdates
+import com.g2ray.client.network.MobileUpdateRepository
+import com.g2ray.client.network.MobileUpdateResult
+import com.g2ray.client.network.MobileVersionResult
+import com.g2ray.client.network.MobileVersionStatus
 import com.g2ray.client.network.RouteCandidateDiscovery
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.network.WakeBackendSelector
@@ -278,6 +283,12 @@ class G2RayViewModel internal constructor(
     }
     private val codespaceWakeCoordinator by lazy {
         CodespaceWakeCoordinator(workerCoordinator, githubCoordinator)
+    }
+    private val mobileUpdates by lazy {
+        GitHubMobileUpdates(
+            GitHubNetwork.createMobileUpdatesApiService(SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane),
+            requireNotNull(MobileUpdateRepository.parse(BuildConfig.PROJECT_RELEASE_REPOSITORY))
+        )
     }
     private val routeCandidateDiscovery by lazy {
         val client = WorkerNetwork.createHttpClient(
@@ -810,6 +821,25 @@ class G2RayViewModel internal constructor(
 
     private fun githubTokenFor(accountId: String): G2RayApiKey? {
         return repository.enabledApiKey(accountId, ApiKeyKind.GITHUB_TOKEN)
+    }
+
+    internal suspend fun checkProjectVersions(accountId: String): MobileVersionResult {
+        val name = accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim().orEmpty()
+        val token = githubTokenFor(accountId)?.encryptedValue.orEmpty()
+        return mobileUpdates.check(name, token)
+    }
+
+    internal suspend fun requestProjectUpdate(accountId: String, status: MobileVersionStatus): MobileUpdateResult {
+        val name = accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim()
+        if (name != status.codespace) return MobileUpdateResult.Rejected("The saved Codespace changed. Recheck versions.")
+        // Re-resolve the repository using the current saved account before a write.
+        val token = githubTokenFor(accountId)?.encryptedValue.orEmpty()
+        val now = (mobileUpdates.check(status.codespace, token) as? MobileVersionResult.Checked)?.status
+            ?: return MobileUpdateResult.Rejected("GitHub status could not be rechecked.")
+        if (now != status || accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim() != status.codespace ||
+            githubTokenFor(accountId)?.encryptedValue != token
+        ) return MobileUpdateResult.Rejected("The account or version changed. Recheck before updating.")
+        return mobileUpdates.request(now, token)
     }
 
     private fun wakeRequestFor(account: G2RayAccount): CodespaceWakeRequest {

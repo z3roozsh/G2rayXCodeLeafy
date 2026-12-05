@@ -35,6 +35,25 @@ val releaseSigningConfigured = releaseKeystorePath.isNotEmpty() &&
     releaseKeyPassword.isNotEmpty() &&
     file(releaseKeystorePath).isFile
 
+val projectRoot = rootProject.projectDir.parentFile
+val releaseRepository = providers.fileContents(rootProject.layout.projectDirectory.file("../mobile-release-repo.txt"))
+    .asText.get().trim()
+check(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,38}/G2rayXCodeLeafy").matches(releaseRepository)) {
+    "Invalid mobile release repository"
+}
+val buildRevision = if (projectRoot.resolve(".git").exists()) {
+    val revision = providers.exec {
+        workingDir(projectRoot)
+        commandLine("git", "rev-parse", "--verify", "HEAD")
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim().takeIf { Regex("[0-9a-f]{40}").matches(it) }
+    val modified = providers.exec {
+        workingDir(projectRoot)
+        commandLine("git", "status", "--porcelain", "--", "g2ray_app")
+    }.standardOutput.asText.get().isNotBlank()
+    revision?.let { if (modified) "$it-local" else it }.orEmpty()
+} else ""
+
 fun sha256(file: File): String {
     val digest = MessageDigest.getInstance("SHA-256")
     file.inputStream().buffered().use { input ->
@@ -118,8 +137,10 @@ android {
     applicationId = "com.g2ray.client"
     minSdk = 24
     targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+        buildConfigField("String", "PROJECT_SOURCE_REVISION", "\"$buildRevision\"")
+        buildConfigField("String", "PROJECT_RELEASE_REPOSITORY", "\"$releaseRepository\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

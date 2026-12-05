@@ -45,6 +45,7 @@ sealed interface SettingsDest {
     object Connection : SettingsDest
     object Routing : SettingsDest
     data class Quota(val accountId: String) : SettingsDest
+    data class Versions(val accountId: String) : SettingsDest
 }
 
 internal fun encodeSettingsDestination(destination: SettingsDest): String = when (destination) {
@@ -58,6 +59,7 @@ internal fun encodeSettingsDestination(destination: SettingsDest): String = when
     is SettingsDest.Profiles -> "profiles|${destination.accountId}"
     is SettingsDest.ProfileImport -> "import|${destination.accountId}"
     is SettingsDest.Quota -> "quota|${destination.accountId}"
+    is SettingsDest.Versions -> "versions|${destination.accountId}"
 }
 
 internal fun decodeSettingsDestination(value: String): SettingsDest? {
@@ -73,6 +75,7 @@ internal fun decodeSettingsDestination(value: String): SettingsDest? {
         "profiles" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::Profiles)
         "import" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::ProfileImport)
         "quota" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::Quota)
+        "versions" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::Versions)
         else -> null
     }
 }
@@ -160,6 +163,7 @@ fun SettingsScreen(
                 onRoutingSettings = { backstack.add(SettingsDest.Routing); Unit },
                 onManageKeys = { backstack.add(SettingsDest.ApiKeys(it)); Unit },
                 onManageQuota = { backstack.add(SettingsDest.Quota(it)); Unit },
+                onManageVersions = { backstack.add(SettingsDest.Versions(it)); Unit },
                 onManageProfiles = { backstack.add(SettingsDest.Profiles(it)); Unit }
             )
         }
@@ -215,6 +219,7 @@ fun SettingsScreen(
         SettingsDest.Connection -> ConnectionSettingsScreen(viewModel, ::handleBack)
         SettingsDest.Routing -> RoutingSettingsScreen(viewModel, ::handleBack)
         is SettingsDest.Quota -> QuotaSettingsScreen(viewModel, currentDest.accountId, ::handleBack)
+        is SettingsDest.Versions -> ProjectVersionsScreen(viewModel, currentDest.accountId, ::handleBack)
       }
       }
       if (feedback != "Idle") Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
@@ -236,6 +241,7 @@ fun AccountsScreen(
     onRoutingSettings: () -> Unit,
     onManageKeys: (String) -> Unit,
     onManageQuota: (String) -> Unit,
+    onManageVersions: (String) -> Unit,
     onManageProfiles: (String) -> Unit
 ) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
@@ -382,6 +388,7 @@ fun AccountsScreen(
                             Row {
                                 TextButton(onClick = { onManageKeys(account.id) }) { Text("Keys") }
                                 TextButton(onClick = { onManageQuota(account.id) }) { Text("Usage") }
+                                TextButton(onClick = { onManageVersions(account.id) }) { Text("Versions") }
                             }
                         }
                     }

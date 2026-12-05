@@ -1,0 +1,64 @@
+name: Mobile project update
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_main:
+        description: Current account repository commit (40 characters)
+        required: true
+        type: string
+      expected_release:
+        description: Reviewed publisher commit (40 characters)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-project-update-main
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a private main repository
+        env:
+          PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+          UPDATE_REF: ${{ github.ref }}
+        run: test "$PRIVATE_REPOSITORY" = true && test "$UPDATE_REF" = refs/heads/main
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          path: destination
+      - name: Resolve the enrolled publisher
+        id: source
+        working-directory: destination
+        shell: bash
+        run: |
+          repository=$(cat mobile-release-repo.txt)
+          [[ "$repository" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/G2rayXCodeLeafy$ ]]
+          printf 'repository=%s\n' "$repository" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        if: steps.source.outputs.repository != github.repository
+        with:
+          repository: ${{ steps.source.outputs.repository }}
+          token: ${{ secrets.G2RAY_RELEASE_READ_TOKEN || github.token }}
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+          path: publisher
+      - name: Publish the confirmed release without force-pushing
+        working-directory: destination
+        env:
+          EXPECTED_MAIN: ${{ inputs.expected_main }}
+          EXPECTED_RELEASE: ${{ inputs.expected_release }}
+          SOURCE_REPO: ${{ steps.source.outputs.repository }}
+        shell: bash
+        run: |
+          source="$GITHUB_WORKSPACE/publisher"
+          [[ "$SOURCE_REPO" != "$GITHUB_REPOSITORY" ]] || source="$PWD"
+          bash scripts/mobile-update.sh publish "$GITHUB_REPOSITORY" "$EXPECTED_MAIN" "$EXPECTED_RELEASE" "$source"

@@ -65,6 +65,9 @@ jobs:
       - name: Verify hobby tunnel compatibility without synthetic keep-alive
         run: bash ./tests/hosting_policy_tests.sh
 
+      - name: Verify mobile release publishing and Codespace checkout guards
+        run: bash ./tests/mobile_update_tests.sh
+
       - name: Run behavior regression tests
         run: |
           # Linux hosts need not provide the legacy python alias.

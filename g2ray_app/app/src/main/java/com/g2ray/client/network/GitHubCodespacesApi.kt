@@ -72,7 +72,17 @@ object GitHubNetwork {
     internal fun createApiService(
         httpClient: OkHttpClient,
         baseUrl: String = API_BASE_URL
-    ): GitHubCodespacesApiService {
+    ): GitHubCodespacesApiService = createRetrofit(httpClient, baseUrl)
+        .create(GitHubCodespacesApiService::class.java)
+
+    internal fun createMobileUpdatesApiService(
+        protectSocket: (Socket) -> Boolean,
+        dnsLookup: (String) -> List<InetAddress>
+    ): GitHubMobileUpdatesApi = createRetrofit(
+        WorkerNetwork.createHttpClient(false, protectSocket, dnsLookup), API_BASE_URL
+    ).create(GitHubMobileUpdatesApi::class.java)
+
+    private fun createRetrofit(httpClient: OkHttpClient, baseUrl: String): Retrofit {
         val client = httpClient.newBuilder()
             // GitHub lifecycle calls are short control-plane requests. Keep a
             // stalled API path from making a user wait for the route deadline.
@@ -106,7 +116,6 @@ object GitHubNetwork {
             .client(client)
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
-            .create(GitHubCodespacesApiService::class.java)
     }
 }
 

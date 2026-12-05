@@ -3756,6 +3756,13 @@ _background_tasks() {
             log_event WARN "background supervisor_superseded pid=$$"
             exit 0
         fi
+        if [[ "$G2RAY_CODESPACES_HOST" == 1 && -f "$DATA_DIR/mobile-update-origin" && -r "$BASE_DIR/scripts/mobile-update.sh" ]]; then
+            local mobile_update
+            mobile_update=$(G2RAY_DATA_DIR="$DATA_DIR" bash "$BASE_DIR/scripts/mobile-update.sh" pull 2>/dev/null)
+            if [[ "$mobile_update" =~ ^updated=[0-9a-f]{40}$ ]]; then
+                log_event INFO "mobile_update $mobile_update action=checkout_only"
+            fi
+        fi
         (( ++version_tick >= G2RAY_SUPERVISOR_VERSION_CHECK_TICKS )) && { version_tick=0; supervisor_reexec_if_stale || true; }
         write_background_supervisor_heartbeat \
             || log_event ERROR "background heartbeat_write_failed phase=loop"
@@ -6150,6 +6157,9 @@ kernel_tcp_value() {
 
 runtime_tuning_diagnostics() {
     local installed expected state=unknown policy
+    if [[ -r "$BASE_DIR/scripts/mobile-update.sh" ]]; then
+        G2RAY_DATA_DIR="$DATA_DIR" bash "$BASE_DIR/scripts/mobile-update.sh" status 2>/dev/null || true
+    fi
     installed=$(timeout 3 "$XRAY_BIN" version 2>/dev/null | awk 'NR==1 && $1=="Xray" {print $2}' || true)
     expected=$(awk '$1=="ARG" && $2 ~ /^XRAY_VERSION=/ {sub(/^XRAY_VERSION=/,"",$2); print $2; exit}' \
         "$BASE_DIR/.devcontainer/Dockerfile" 2>/dev/null || true)
