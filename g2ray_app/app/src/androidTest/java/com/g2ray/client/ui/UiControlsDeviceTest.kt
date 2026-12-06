@@ -115,7 +115,7 @@ class UiControlsDeviceTest {
             hideKeyboard()
             compose.onNodeWithText("Save routing").performClick()
             compose.waitForIdle()
-            compose.onNode(hasText("Enter domain names only", substring = true)).assertIsDisplayed()
+            compose.onNodeWithText("Enter domain names, such as example.ir; not URLs, IPs or paths").assertIsDisplayed()
             assertEquals("Invalid draft replaced the saved policy", saved, prefs.getRoutingPolicy())
         }
     }
