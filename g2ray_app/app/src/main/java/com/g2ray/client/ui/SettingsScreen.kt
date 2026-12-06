@@ -889,16 +889,10 @@ fun ProfilesScreen(
     val account = remember(accountId, accounts) { accounts.find { it.id == accountId } }
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val activeSelection by viewModel.activeSelection.collectAsStateWithLifecycle()
-    val now = System.currentTimeMillis()
     val measurementNetworkKey by viewModel.measurementNetworkKey.collectAsStateWithLifecycle()
-    val accountProfiles = profiles
-        .filter { it.accountId == accountId }
-        .sortedWith(
-            compareBy<StoredG2RayProfile> { ProfileHealth.rank(it, now, measurementNetworkKey) }
-                .thenBy { ProfileHealth.delaySortValue(it, now, measurementNetworkKey) }
-                .thenByDescending { it.lastDelayTestedAt ?: 0L }
-                .thenBy { it.createdAt }
-        )
+    val accountProfiles = ProfileHealth.sortForBrowsing(
+        profiles.filter { it.accountId == accountId }, networkKey = measurementNetworkKey
+    )
     var profilePendingDelete by remember { mutableStateOf<StoredG2RayProfile?>(null) }
 
     Scaffold(

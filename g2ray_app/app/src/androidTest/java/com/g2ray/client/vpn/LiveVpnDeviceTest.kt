@@ -390,6 +390,15 @@ class LiveVpnDeviceTest {
         })
     }
 
+    fun selectedProfileMeasuresInstagramOnSameEdge() {
+        val args = InstrumentationRegistry.getArguments()
+        require(args.getString("sameEdgeComparison") == "true" && args.getString("smallProbesOnly") == "true")
+        runLiveTest(acceptanceCheck = { context, client ->
+            InstagramDeviceAcceptance().measure(context, ::report)
+            assertResponsiveQuorum(probeHttpsQuorum(client, "after_instagram"), "after_instagram")
+        })
+    }
+
     @Test
     fun selectedProfileSavesVerifiedSameEdgeWebSocket() {
         val args = InstrumentationRegistry.getArguments()

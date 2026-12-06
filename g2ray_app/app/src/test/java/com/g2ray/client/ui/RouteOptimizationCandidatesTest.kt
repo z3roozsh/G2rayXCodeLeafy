@@ -34,6 +34,26 @@ class RouteOptimizationCandidatesTest {
     }
 
     @Test
+    fun manualOptimizeIncludesEverySavedProfileAndTheBoundedDiscoveries() {
+        val existing = (1..47).map { index ->
+            val parsed = profile("xhttp", "20.85.77.$index")
+            StoredG2RayProfile(
+                id = "p$index", accountId = "a", displayName = "Test $index", rawUri = parsed.rawUri,
+                transport = parsed.transport, address = parsed.address, port = parsed.port,
+                sni = requireNotNull(parsed.sni), hostHeader = requireNotNull(parsed.hostHeader), path = parsed.path,
+                isDefault = index == 1, createdAt = index.toLong(), updatedAt = index.toLong()
+            ) to parsed
+        }
+        val discoveries = (48..65).map { profile("ws", "20.85.77.$it") }
+        val manual = G2RayViewModel.routeOptimizationProbes(existing, discoveries, manual = true)
+        val automatic = G2RayViewModel.routeOptimizationProbes(existing, discoveries, manual = false)
+        assertEquals(existing.map { it.first.id }, manual.mapNotNull { it.stored?.id })
+        assertEquals(discoveries, manual.filter { it.generated }.map { it.profile })
+        assertEquals(30, automatic.size)
+        assertEquals(existing.first().first, automatic.first().stored)
+    }
+
+    @Test
     fun duplicatesAndKnownEndpointsDoNotConsumeNewCandidateBudget() {
         val xhttp = profile("xhttp")
         val existing = listOf(xhttp, profile("ws"), profile("xhttp", "20.85.77.2"))

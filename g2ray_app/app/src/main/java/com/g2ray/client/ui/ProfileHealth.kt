@@ -2,11 +2,14 @@ package com.g2ray.client.ui
 
 import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.network.RouteMeasurementContext
+import com.g2ray.client.vpn.RoutePerformanceSummary
 
 object ProfileHealth {
     const val DELAY_FRESHNESS_MS = 15 * 60 * 1000L
     const val THROUGHPUT_FRESHNESS_MS = 6 * 60 * 60 * 1000L
     const val UNAVAILABLE_DELETE_FAILURES = 2
+    internal const val UNKNOWN_TRANSFER_PENALTY_MS = 750L
+    private const val MISSING_UPLOAD_SAMPLE_PENALTY_MS = 250L
 
     fun displayDelay(
         profile: StoredG2RayProfile,
@@ -81,9 +84,10 @@ object ProfileHealth {
         return when {
             profile.lastDelayTestedAt == null -> 2
             !isDelayFresh(profile, now, networkKey) -> 3
-            profile.delayFailureCount > 0 -> 4
+            profile.lastDelayMs?.let { it in 1L..9_999L } != true -> 4
             profile.lastDelaySampleCount < 3 ||
-                profile.lastDelaySuccessfulSamples * 2 < profile.lastDelaySampleCount -> 1
+                profile.lastDelaySuccessfulSamples !in
+                    (profile.lastDelaySampleCount / 2 + 1)..profile.lastDelaySampleCount -> 1
             else -> 0
         }
     }
@@ -97,9 +101,52 @@ object ProfileHealth {
     fun delaySortValue(profile: StoredG2RayProfile, now: Long = System.currentTimeMillis(), networkKey: String? = null): Long {
         if (!isDelayFresh(profile, now, networkKey)) return Long.MAX_VALUE
         val median = profile.lastDelayMs?.takeIf { it in 1..9_999 } ?: return Long.MAX_VALUE
-        val p95 = profile.lastDelayP95Ms?.takeIf { it in median..60_000L } ?: median
-        val tailPenalty = (p95 - median) / 2L
-        val jitterPenalty = profile.lastDelayJitterMs?.takeIf { it in 0..60_000L } ?: 0L
-        return median + tailPenalty + jitterPenalty
+        return responseCost(median, profile.lastDelayP95Ms, profile.lastDelayJitterMs,
+            profile.lastDelaySuccessfulSamples, profile.lastDelaySampleCount)
+    }
+
+    internal fun responseCost(median: Long, tail: Long?, jitter: Long?, successes: Int, samples: Int): Long {
+        val p95 = tail?.takeIf { it in median..60_000L } ?: median
+        val jitterPenalty = jitter?.takeIf { it in 0..60_000L } ?: 0L
+        val retries = (samples.coerceAtLeast(0) - successes.coerceAtLeast(0)).coerceAtLeast(0)
+        return median + (p95 - median) / 2L + jitterPenalty + retries * 300L
+    }
+
+    internal fun transferCost(performance: RoutePerformanceSummary?): Long {
+        if (performance?.success != true) return 0L
+        // A small page/feed payload matters more here than bulk throughput.
+        fun transferMs(bytes: Long, rate: Long) = (bytes * 1_000L / rate).coerceAtMost(5_000L)
+        val download = performance.downloadBps?.takeIf { it > 0L }
+            ?.let { transferMs(256L * 1024, it) } ?: UNKNOWN_TRANSFER_PENALTY_MS
+        val upload = performance.uploadBps?.takeIf { it > 0L }
+            ?.let { transferMs(32L * 1024, it) / 2L } ?: MISSING_UPLOAD_SAMPLE_PENALTY_MS
+        return download + upload
+    }
+
+    internal fun freshPerformance(
+        profile: StoredG2RayProfile, now: Long, networkKey: String?
+    ): RoutePerformanceSummary? {
+        if (!isThroughputFresh(profile, now, networkKey)) return null
+        return RoutePerformanceSummary(true, profile.lastDownloadBps, profile.lastUploadBps, profile.lastThroughputError)
+    }
+
+    internal fun sortForBrowsing(
+        profiles: List<StoredG2RayProfile>, now: Long = System.currentTimeMillis(), networkKey: String?
+    ): List<StoredG2RayProfile> {
+        val delays = profiles.associate { it.id to delaySortValue(it, now, networkKey) }
+        val performance = profiles.filter { delays[it.id] != Long.MAX_VALUE }
+            .mapNotNull { profile -> freshPerformance(profile, now, networkKey)?.let { profile.id to it } }
+            .toMap()
+        return profiles.sortedWith(compareBy<StoredG2RayProfile> { rank(it, now, networkKey) }
+            .thenBy { profile ->
+                val delay = delays.getValue(profile.id)
+                if (delay == Long.MAX_VALUE) delay else delay + (
+                    performance[profile.id]?.let(::transferCost)
+                        ?: if (performance.isNotEmpty()) UNKNOWN_TRANSFER_PENALTY_MS else 0L
+                )
+            }
+            .thenByDescending { it.lastDelayTestedAt ?: 0L }
+            .thenBy { it.createdAt }
+            .thenBy { it.id })
     }
 }

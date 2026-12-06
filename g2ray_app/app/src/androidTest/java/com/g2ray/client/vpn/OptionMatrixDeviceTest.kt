@@ -11,6 +11,9 @@ import android.os.Debug
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -24,6 +27,7 @@ import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnEngineMode
 import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.parser.VlessUriParser
+import com.g2ray.client.ui.G2RayViewModel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import okhttp3.OkHttpClient
@@ -40,6 +44,46 @@ import java.util.concurrent.TimeUnit
 /** Opt-in real preference/service/TUN interaction checks; never edits accounts or profiles. */
 @RunWith(AndroidJUnit4::class)
 class OptionMatrixDeviceTest {
+    @Test fun manualOptimizeChecksAllSavedConfigsWithoutSelectingOne() = runBlocking {
+        assumeTrue("Requires opt-in liveOptimize=true", args().getString("liveOptimize") == "true")
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = context.accountRepository
+        val selection = repo.activeSelection.value
+        val account = repo.accounts.value.single { it.id == selection.accountId }
+        assertEquals(requireNotNull(args().getString("expectedCodespace")), account.codespaceName)
+        val profiles = repo.profiles.value.filter { it.accountId == account.id }
+        assertTrue(profiles.isNotEmpty() && profiles.all { VlessUriParser.parse(it.rawUri).isSuccess })
+        val routing = VpnEnginePreferences(context.secureStore).getRoutingPolicy()
+        stop(context)
+        val owner = object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
+        try {
+            val vm = withContext(Dispatchers.Main) {
+                ViewModelProvider(owner, ViewModelProvider.AndroidViewModelFactory(context))[G2RayViewModel::class.java]
+            }
+            val started = System.currentTimeMillis()
+            withContext(Dispatchers.Main) { vm.optimizeRoutes() }
+            withTimeout(5_000L) { vm.isRouteOptimizing.first { it } }
+            withTimeout(360_000L) { vm.isRouteOptimizing.first { !it } }
+            val status = vm.statusMessage.value.orEmpty()
+            assertTrue(status, status.contains("Checked ${profiles.size}/${profiles.size} saved configs"))
+            val after = repo.profiles.value.filter { it.accountId == account.id }
+            profiles.forEach { old ->
+                val measured = after.single { it.id == old.id }
+                assertEquals("Optimize must not edit an existing config", old.rawUri, measured.rawUri)
+                assertTrue("Saved config did not get three fresh samples",
+                    (measured.lastDelayTestedAt ?: 0L) >= started && measured.lastDelaySampleCount == 3)
+            }
+            assertEquals(selection, repo.activeSelection.value)
+            assertEquals(routing, VpnEnginePreferences(context.secureStore).getRoutingPolicy())
+            val ranked = withTimeout(5_000L) { vm.activeCodespaceProfiles.first { it.size == after.size } }
+            assertEquals(after.map { it.id }.toSet(), ranked.map { it.id }.toSet())
+            report("event=manual_optimize_verified saved_checked=${profiles.size} added=${after.size - profiles.size} " +
+                "ranked=${ranked.size} selection_unchanged=true routing_unchanged=true")
+        } finally {
+            withContext(Dispatchers.Main) { owner.viewModelStore.clear() }
+        }
+    }
+
     @Test fun optionBackupRestoresCustomRoutingAndAcceptsLegacySnapshots() {
         val store = object : SecureKeyValueStore {
             private val values = mutableMapOf<String, String>()
@@ -140,6 +184,7 @@ class OptionMatrixDeviceTest {
             "startup" -> tests.selectedProfileStartsWithSmallProbes()
             "browsing" -> tests.selectedProfileMeasuresSameEdgeBrowsingAndTransfers()
             "video" -> tests.selectedProfilePlaysBoundedYoutubeSample()
+            "instagram" -> tests.selectedProfileMeasuresInstagramOnSameEdge()
             "recovery" -> tests.selectedProfileRecoversAfterMobileDataOutage()
             "save" -> tests.selectedProfileSavesVerifiedSameEdgeWebSocket()
             else -> error("Select a comparison phase")

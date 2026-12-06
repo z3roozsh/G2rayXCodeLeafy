@@ -617,6 +617,16 @@ saved. Only the explicit `save` phase plus
 `saveSameEdgeWebSocket=true` adds a verified backup to the saved profiles;
 it never selects that profile or changes the saved routing rules.
 
+For a signed-in Instagram comparison, use `comparisonPhase=instagram` on a
+phone with Instagram installed and no matching bypass rules. Compare both
+transports in alternating order. The test reports observed feed changes and
+Reels video-region motion, without saving any post text or images. An
+unconfirmed sample does not prove a successful refresh or playback, and a
+cached post or Reel cannot establish a cold-network loading time.
+The media check starts at a 36 MiB device-mobile budget. Use the same explicit
+`instagramBudgetMiB` (36 to 144) for both transports when prefetching needs
+more headroom; the counters include other apps.
+
 If the saved XHTTP profile uses a hostname and the saved WS profile uses a
 pinned IP, run `allDataPathSwitchEngineAndTransportCombinations` with
 `sameEdgeComparison=true`, `expectedCodespace`, `comparisonEdge`,
@@ -625,6 +635,12 @@ profile against the selected account, temporarily pins the test's XHTTP
 profile to that IP, and leaves both saved profiles unchanged. Set
 `optionDpi=false` when checking the normal modes without experimental
 DPI compatibility.
+
+With an available Codespace, the opt-in
+`OptionMatrixDeviceTest#manualOptimizeChecksAllSavedConfigsWithoutSelectingOne`
+uses `liveOptimize=true` and `expectedCodespace` to run the manual Optimize
+action. It may add verified discoveries and save measurement history, but
+requires each existing config, the active selection, and routing to survive.
 
 ## Phone Exit and Streaming Acceptance
 

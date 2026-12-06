@@ -150,6 +150,32 @@ class ProfileHealthTest {
     }
 
     @Test
+    fun browsingOrderUsesRetriesTailAndUsefulSmallTransfersBeforeRawPing() {
+        val now = 1_000_000L
+        val stable = profile(now, 3, 3).copy(id = "stable", lastDelayMs = 150, lastDelayP95Ms = 170,
+            lastDownloadBps = 4_000_000, lastUploadBps = 900_000,
+            lastThroughputTestedAt = now, lastThroughputNetworkKey = networkKey)
+        val slowTransfer = stable.copy(id = "slow-transfer", lastDelayMs = 80, lastDelayP95Ms = 100,
+            lastDownloadBps = 300_000)
+        val unstable = stable.copy(id = "unstable", lastDelayMs = 85, lastDelayP95Ms = 520,
+            lastDelayJitterMs = 90, lastDelaySuccessfulSamples = 2)
+        val failed = stable.copy(id = "failed", lastDelayMs = null, lastDelaySuccessfulSamples = 0)
+        assertEquals(listOf("stable", "unstable", "slow-transfer", "failed"),
+            ProfileHealth.sortForBrowsing(listOf(failed, slowTransfer, unstable, stable), now, networkKey).map { it.id })
+    }
+
+    @Test
+    fun browsingOrderDoesNotUseOtherNetworksTransferNumbersOrAcceptHalfSuccess() {
+        val now = 1_000_000L
+        val fasterHttps = profile(now, 3, 3).copy(id = "fast", lastDelayMs = 100,
+            lastDownloadBps = 100_000, lastThroughputTestedAt = now, lastThroughputNetworkKey = "other-network")
+        val slowerHttps = profile(now, 3, 3).copy(id = "slow", lastDelayMs = 200)
+        val halfSuccess = profile(now, 2, 4).copy(id = "provisional", lastDelayMs = 50)
+        assertEquals(listOf("fast", "slow", "provisional"),
+            ProfileHealth.sortForBrowsing(listOf(halfSuccess, slowerHttps, fasterHttps), now, networkKey).map { it.id })
+    }
+
+    @Test
     fun anotherNetworksFreshSuccessIsRetainedButNeverRankedOrDisplayedAsCurrent() {
         val now = 1_000_000L
         val stored = profile(now, 3, 3)

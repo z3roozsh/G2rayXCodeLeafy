@@ -77,7 +77,7 @@ private fun failedDelaySummary(message: String): XrayDelaySummary {
     )
 }
 
-private data class RouteOptimizationProbe(
+internal data class RouteOptimizationProbe(
     val stored: StoredG2RayProfile?,
     val profile: G2RayProfile,
     val generated: Boolean
@@ -309,15 +309,20 @@ class G2RayViewModel internal constructor(
     companion object {
         private fun rankedCodespaceProfiles(
             profiles: List<StoredG2RayProfile>, accountId: String?, networkKey: String?
-        ): List<StoredG2RayProfile> {
-            val now = System.currentTimeMillis()
-            return profiles.filter { it.accountId == accountId }
-                .sortedWith(
-                    compareBy<StoredG2RayProfile> { ProfileHealth.rank(it, now, networkKey) }
-                        .thenBy { ProfileHealth.delaySortValue(it, now, networkKey) }
-                        .thenByDescending { it.lastDelayTestedAt ?: 0L }
-                        .thenBy { it.createdAt }
-                )
+        ): List<StoredG2RayProfile> = ProfileHealth.sortForBrowsing(
+            profiles.filter { it.accountId == accountId }, networkKey = networkKey
+        )
+
+        internal fun routeOptimizationProbes(
+            existing: List<Pair<StoredG2RayProfile, G2RayProfile>>,
+            generated: List<G2RayProfile>,
+            manual: Boolean
+        ): List<RouteOptimizationProbe> = buildList {
+            val saved = if (manual) existing else
+                existing.take((MAX_ROUTE_OPTIMIZATION_PROBES - generated.size).coerceAtLeast(1))
+            saved.forEach { (stored, profile) -> add(RouteOptimizationProbe(stored, profile, generated = false)) }
+            val discoveries = if (manual) generated else generated.take((MAX_ROUTE_OPTIMIZATION_PROBES - size).coerceAtLeast(0))
+            discoveries.forEach { add(RouteOptimizationProbe(null, it, generated = true)) }
         }
 
         private fun preferenceReadError(error: Exception): String =
@@ -543,23 +548,10 @@ class G2RayViewModel internal constructor(
         ): Long {
             val median = summary.medianMs?.takeIf { summary.success && it in 1..9999 }
                 ?: return Long.MAX_VALUE
-            val tailPenalty = ((summary.p95Ms ?: median) - median).coerceAtLeast(0L) / 2L
-            val jitterPenalty = summary.jitterMs?.coerceAtLeast(0L) ?: 0L
-            val failedSamples = (summary.totalSamples - summary.successfulSamples).coerceAtLeast(0)
-            val retryPenalty = failedSamples * 300L
             val deprecatedTransportPenalty = if (transport == Transport.WS) 20L else 0L
-            val transferPenalty = if (performance?.success == true) {
-                val downloadMs = transferTimeMs(256L * 1024L, performance.downloadBps)
-                val uploadMs = performance.uploadBps
-                    ?.takeIf { it > 0L }
-                    ?.let { transferTimeMs(32L * 1024L, it) / 2L }
-                    ?: MISSING_UPLOAD_SAMPLE_PENALTY_MS
-                downloadMs + uploadMs
-            } else {
-                0L
-            }
-            return median + tailPenalty + jitterPenalty + retryPenalty +
-                deprecatedTransportPenalty + transferPenalty
+            return ProfileHealth.responseCost(median, summary.p95Ms, summary.jitterMs,
+                summary.successfulSamples, summary.totalSamples) + deprecatedTransportPenalty +
+                ProfileHealth.transferCost(performance)
         }
 
         private fun routeOptimizationComparisonScore(
@@ -572,15 +564,10 @@ class G2RayViewModel internal constructor(
             val score = routeOptimizationScore(summary, transport, performance)
             if (score == Long.MAX_VALUE) return score
             return score + if (hasPerformanceEvidence && performance?.success != true) {
-                UNKNOWN_TRANSFER_PENALTY_MS
+                ProfileHealth.UNKNOWN_TRANSFER_PENALTY_MS
             } else {
                 0L
             }
-        }
-
-        private fun transferTimeMs(bytes: Long, bytesPerSecond: Long?): Long {
-            val rate = bytesPerSecond?.takeIf { it > 0L } ?: return 0L
-            return ((bytes * 1_000L) / rate).coerceIn(0L, 5_000L)
         }
 
         private fun shouldAutoOptimizeRoutes(
@@ -609,9 +596,6 @@ class G2RayViewModel internal constructor(
         private const val MAX_GENERATED_ROUTE_PROBES = 12
         private const val MAX_MANUAL_THROUGHPUT_PROBES = 3
         private const val MAX_AUTO_THROUGHPUT_PROBES = 2
-        private const val THROUGHPUT_RESULT_MAX_AGE_MS = 6 * 60 * 60 * 1000L
-        private const val UNKNOWN_TRANSFER_PENALTY_MS = 750L
-        private const val MISSING_UPLOAD_SAMPLE_PENALTY_MS = 250L
 
         private fun mergeRouteState(
             previous: AppConnectionState,
@@ -1768,6 +1752,8 @@ class G2RayViewModel internal constructor(
         val parsedProfiles = storedProfiles.mapNotNull { stored ->
             VlessUriParser.parse(stored.rawUri).getOrNull()?.let { stored to it }
         }
+        val validIds = parsedProfiles.mapTo(hashSetOf()) { it.first.id }
+        val invalidProfiles = if (manual) storedProfiles.filterNot { it.id in validIds } else emptyList()
         if (parsedProfiles.isEmpty()) {
             _statusMessage.value = "No valid configs are available for route optimization."
             return
@@ -1807,7 +1793,8 @@ class G2RayViewModel internal constructor(
         val discovered = routeCandidateDiscovery.discover(hostnames, existingAddresses)
 
         val generatedProfiles = generateRouteCandidates(
-            parsedProfiles.map { it.second }, discovered.map { it.address }
+            parsedProfiles.map { it.second }, discovered.map { it.address },
+            limit = if (manual) discovered.size * 2 else MAX_GENERATED_ROUTE_PROBES
         )
 
         val now = System.currentTimeMillis()
@@ -1818,45 +1805,30 @@ class G2RayViewModel internal constructor(
                 .thenBy { ProfileHealth.delaySortValue(it.first, now, networkKey) }
                 .thenBy { it.first.createdAt }
         )
-        val existingLimit = (MAX_ROUTE_OPTIMIZATION_PROBES - generatedProfiles.size).coerceAtLeast(1)
-        val probes = buildList {
-            orderedExisting.take(existingLimit).forEach { (stored, profile) ->
-                add(RouteOptimizationProbe(stored, profile, generated = false))
-            }
-            generatedProfiles.take(MAX_ROUTE_OPTIMIZATION_PROBES - size).forEach { profile ->
-                add(RouteOptimizationProbe(null, profile, generated = true))
-            }
-        }
+        val probes = routeOptimizationProbes(orderedExisting, generatedProfiles, manual)
         if (probes.isEmpty()) {
             _statusMessage.value = "No bounded route candidates were available to verify."
             return
         }
 
         val testedIds = probes.mapNotNull { it.stored?.id }
-        testedIds.forEach { id ->
-            _profileDelayStates.value = _profileDelayStates.value + (id to ProfileDelayState(testing = true))
-        }
+        _profileDelayStates.value = _profileDelayStates.value +
+            testedIds.associateWith { ProfileDelayState(testing = true) }
         _statusMessage.value = "Verifying ${probes.size} routes through libXray from this phone..."
-        val quickSummaries = measureQuickProfiles(probes.map { it.profile }, measurement = measurement)
-        val finalists = optimizationConfirmationCandidates(
-            parsedProfiles.firstOrNull { it.first.id == selection.profileId }?.second,
-            probes.map { it.profile }.zip(quickSummaries)
-        )
-        val confirmationByRoute = if (finalists.isNotEmpty()) {
-            _statusMessage.value = "Confirming response consistency on ${finalists.size} route finalists..."
-            val confirmed = withContext(Dispatchers.IO) {
-                routeProbeManagerFactory().measureDelaySummaryBatch(
-                    profiles = finalists,
-                    datDir = getApplication<Application>().filesDir.absolutePath,
-                    dpiCompatibilityEnabled = dpiCompatibilityEnabled.value,
-                    checkActive = { coroutineContext.ensureActive(); checkMeasurementNetwork(measurement) }
-                )
+        val profilesToMeasure = probes.map { it.profile }
+        val summaries = if (manual) {
+            measureRepeatedProfiles(profilesToMeasure, measurement)
+        } else {
+            val quick = measureQuickProfiles(profilesToMeasure, measurement = measurement)
+            val finalists = optimizationConfirmationCandidates(
+                parsedProfiles.firstOrNull { it.first.id == selection.profileId }?.second,
+                profilesToMeasure.zip(quick)
+            )
+            val confirmed = measureRepeatedProfiles(finalists, measurement)
+            val confirmationByRoute = finalists.map(VlessUriParser::semanticRouteKey).zip(confirmed).toMap()
+            profilesToMeasure.zip(quick).map { (profile, summary) ->
+                confirmationByRoute[VlessUriParser.semanticRouteKey(profile)] ?: summary
             }
-            checkMeasurementNetwork(measurement)
-            finalists.map(VlessUriParser::semanticRouteKey).zip(confirmed).toMap()
-        } else emptyMap()
-        val summaries = probes.zip(quickSummaries).map { (probe, quick) ->
-            confirmationByRoute[VlessUriParser.semanticRouteKey(probe.profile)] ?: quick
         }
         val delayMeasuredAt = System.currentTimeMillis()
         val measured = probes.zip(summaries)
@@ -1882,8 +1854,8 @@ class G2RayViewModel internal constructor(
             return
         }
 
-        val generatedSuccesses = successful.mapNotNull { (probe, _) ->
-            probe.profile.takeIf { probe.generated }
+        val generatedSuccesses = successful.mapNotNull { (probe, summary) ->
+            probe.profile.takeIf { probe.generated && (!manual || routeIsConfirmed(summary)) }
         }
         val idsBeforeImport = repository.profiles.value.mapTo(hashSetOf()) { it.id }
         val importedGenerated = withContext(Dispatchers.IO) {
@@ -1897,20 +1869,8 @@ class G2RayViewModel internal constructor(
         }.distinctBy { it.first.id }
 
         val performanceNow = System.currentTimeMillis()
-        fun persistedPerformance(stored: StoredG2RayProfile): RoutePerformanceSummary? {
-            val testedAt = stored.lastThroughputTestedAt ?: return null
-            val age = performanceNow - testedAt
-            if (age !in 0..THROUGHPUT_RESULT_MAX_AGE_MS ||
-                !RouteMeasurementContext.matches(stored.lastThroughputNetworkKey, networkKey)
-            ) return null
-            val download = stored.lastDownloadBps?.takeIf { it > 0L } ?: return null
-            return RoutePerformanceSummary(
-                success = true,
-                downloadBps = download,
-                uploadBps = stored.lastUploadBps?.takeIf { it > 0L },
-                error = stored.lastThroughputError
-            )
-        }
+        fun persistedPerformance(stored: StoredG2RayProfile) =
+            ProfileHealth.freshPerformance(stored, performanceNow, networkKey)
         val effectivePerformance = measuredStored.mapNotNull { (stored, _, _) ->
             persistedPerformance(stored)?.let { stored.id to it }
         }.toMap().toMutableMap()
@@ -1973,7 +1933,7 @@ class G2RayViewModel internal constructor(
                 id = stored.id,
                 success = delayMs != null,
                 delayMs = if (preserveFreshAccurateHistory) stored.lastDelayMs else delayMs,
-                error = if (delayMs == null) summary.error ?: "Delay test failed" else null,
+                error = if (delayMs == null) summary.error ?: "Delay test failed" else summary.error,
                 p95Ms = if (preserveFreshAccurateHistory) stored.lastDelayP95Ms else summary.p95Ms,
                 jitterMs = if (preserveFreshAccurateHistory) stored.lastDelayJitterMs else summary.jitterMs,
                 successfulSamples = if (preserveFreshAccurateHistory) {
@@ -1989,27 +1949,38 @@ class G2RayViewModel internal constructor(
                 delayTestedAt = if (preserveFreshAccurateHistory) stored.lastDelayTestedAt else delayMeasuredAt,
                 networkKey = networkKey
             )
+        } + invalidProfiles.map { profile ->
+            ProfileDelayUpdate(
+                id = profile.id, success = false, delayMs = null, error = "Invalid config",
+                delayTestedAt = delayMeasuredAt, networkKey = networkKey
+            )
         }
         withContext(Dispatchers.IO) {
             checkMeasurementNetwork(measurement)
             repository.recordProfileDelays(updates)
         }
 
-        measuredStored.forEach { (stored, _, summary) ->
+        val statuses = measuredStored.associate { (stored, _, summary) ->
             val delayMs = summary.medianMs?.takeIf { summary.success && it in 1..9999 }
-            _profileDelayStates.value = _profileDelayStates.value + (
-                stored.id to ProfileDelayState(
-                    testing = false,
-                    delayMs = delayMs,
-                    p95Ms = summary.p95Ms,
-                    jitterMs = summary.jitterMs,
-                    successfulSamples = summary.successfulSamples,
-                    sampleCount = summary.totalSamples,
-                    error = if (delayMs == null) summary.error ?: "Delay test failed" else null,
-                    testedAt = System.currentTimeMillis(),
-                    networkKey = networkKey
-                )
+            stored.id to ProfileDelayState(
+                delayMs = delayMs, p95Ms = summary.p95Ms, jitterMs = summary.jitterMs,
+                successfulSamples = summary.successfulSamples, sampleCount = summary.totalSamples,
+                error = if (delayMs == null) summary.error ?: "Delay test failed" else null,
+                testedAt = delayMeasuredAt, networkKey = networkKey
             )
+        }
+        _profileDelayStates.value = _profileDelayStates.value + statuses + invalidProfiles.associate {
+            it.id to ProfileDelayState(error = "Invalid config", testedAt = delayMeasuredAt, networkKey = networkKey)
+        }
+
+        val addedCount = importedGenerated.count { it.id !in idsBeforeImport }
+        if (manual) {
+            _statusMessage.value = "Checked ${parsedProfiles.size}/${storedProfiles.size} saved configs and " +
+                "${generatedProfiles.size} new routes. ${summaries.count(::routeIsConfirmed)} passed repeated checks" +
+                (if (addedCount > 0) "; added $addedCount" else "") +
+                (if (invalidProfiles.isNotEmpty()) "; ${invalidProfiles.size} invalid kept" else "") +
+                ". Ranked for browsing. Selection unchanged."
+            return
         }
 
         val hasPerformanceEvidence = effectivePerformance.values.any { it.success }
@@ -2023,7 +1994,12 @@ class G2RayViewModel internal constructor(
             performance = effectivePerformance[stored.id],
             hasPerformanceEvidence = hasPerformanceEvidence
         )
+        val selectedTransport = storedProfiles.firstOrNull { it.id == selection.profileId }?.transport
+        // Synthetic measurements do not prove that another transport preserves
+        // playback or network recovery. Keep automatic selection within the
+        // current transport; actual connection recovery has its own policy.
         val best = measuredStored.asSequence()
+            .filter { (stored, _, _) -> selectedTransport == null || stored.transport == selectedTransport }
             .filter { (_, _, summary) -> routeIsConfirmed(summary) }
             .minByOrNull { (stored, profile, summary) ->
                 comparisonScore(stored, profile, summary)
@@ -2050,11 +2026,10 @@ class G2RayViewModel internal constructor(
                 repository.selectProfile(chosen.first.id)
             }
         }
-        val addedCount = importedGenerated.count { it.id !in idsBeforeImport }
         val selectedDelay = chosen?.third?.medianMs
         _statusMessage.value = buildString {
             append("Route optimization verified ${successful.size}/${probes.size} configs")
-            append(", consistency-confirmed ${confirmationByRoute.values.count(::routeIsConfirmed)}/${finalists.size}")
+            append(", consistency-confirmed ${summaries.count(::routeIsConfirmed)}/${probes.size}")
             if (addedCount > 0) append(", added $addedCount")
             if (measuredPerformance.isNotEmpty()) {
                 append(", transfer-tested ${measuredPerformance.values.count { it.success }}/${measuredPerformance.size}")
@@ -2067,6 +2042,28 @@ class G2RayViewModel internal constructor(
                 append(", selection unchanged: no route passed repeated checks")
             }
             append('.')
+        }
+    }
+
+    private suspend fun measureRepeatedProfiles(
+        profiles: List<G2RayProfile>, measurement: RouteMeasurementContext.Snapshot
+    ): List<XrayDelaySummary> {
+        if (profiles.isEmpty()) return emptyList()
+        val manager = routeProbeManagerFactory()
+        val datDir = getApplication<Application>().filesDir.absolutePath
+        val dpi = dpiCompatibilityEnabled.value
+        return buildList {
+            for (chunk in profiles.chunked(5)) {
+                _statusMessage.value = "Checking response consistency: $size/${profiles.size} routes..."
+                val results = withContext(Dispatchers.IO) {
+                    checkMeasurementNetwork(measurement)
+                    manager.measureDelaySummaryBatch(chunk, datDir, dpiCompatibilityEnabled = dpi,
+                        checkActive = { coroutineContext.ensureActive(); checkMeasurementNetwork(measurement) })
+                }
+                checkMeasurementNetwork(measurement)
+                check(results.size == chunk.size) { "Incomplete route measurements" }
+                addAll(results)
+            }
         }
     }
 
