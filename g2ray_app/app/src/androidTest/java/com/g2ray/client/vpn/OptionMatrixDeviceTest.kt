@@ -17,6 +17,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.g2ray.client.G2RayApplication
 import com.g2ray.client.MainActivity
+import com.g2ray.client.data.SecureKeyValueStore
 import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.model.Transport
 import com.g2ray.client.model.TunnelState
@@ -39,6 +40,53 @@ import java.util.concurrent.TimeUnit
 /** Opt-in real preference/service/TUN interaction checks; never edits accounts or profiles. */
 @RunWith(AndroidJUnit4::class)
 class OptionMatrixDeviceTest {
+    @Test fun optionBackupRestoresCustomRoutingAndAcceptsLegacySnapshots() {
+        val store = object : SecureKeyValueStore {
+            private val values = mutableMapOf<String, String>()
+            override fun getString(key: String, defaultValue: String?) = values[key] ?: defaultValue
+            override fun putString(key: String, value: String?) {
+                if (value == null) values.remove(key) else values[key] = value
+            }
+            override fun putStrings(values: Map<String, String?>) = values.forEach(::putString)
+            override fun remove(vararg keys: String) {
+                keys.forEach(values::remove)
+            }
+        }
+        val prefs = VpnEnginePreferences(store)
+        val original = RoutingPolicy(
+            bypassDomains = listOf("lan.fixture.invalid"),
+            customRulesEnabled = true,
+            customRules = listOf(RoutingRule(RoutingAction.Block, domains = listOf("domain:fixture.invalid")))
+        )
+        prefs.setRoutingPolicy(original)
+        val raw = OPTION_KEYS.associateWith { store.getString(it, null) }
+        val encoded = JSONObject(raw.mapValues { it.value ?: JSONObject.NULL }).toString()
+
+        prefs.setRoutingPolicy(RoutingPolicy())
+        store.putStrings(parseOptionBackup(JSONObject(encoded)))
+        assertEquals(original, prefs.readSettings().routingPolicy)
+        assertEquals(raw, OPTION_KEYS.associateWith { store.getString(it, null) })
+
+        val legacy = JSONObject(encoded).apply {
+            remove("vpn_custom_routing_enabled")
+            remove("vpn_custom_routing_rules")
+        }
+        val newerRules = listOf(RoutingRule(RoutingAction.Proxy, domains = listOf("domain:another.invalid")))
+        prefs.setRoutingPolicy(RoutingPolicy(customRulesEnabled = true, customRules = newerRules))
+        store.putStrings(parseOptionBackup(legacy))
+        assertEquals(original.copy(customRules = newerRules), prefs.readSettings().routingPolicy)
+
+        assertThrows(IllegalStateException::class.java) {
+            parseOptionBackup(JSONObject(encoded).put("vpn_diagnostics_enabled", true))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            parseOptionBackup(JSONObject(encoded).put("unexpected", "value"))
+        }
+        assertThrows(IllegalStateException::class.java) {
+            parseOptionBackup(JSONObject(encoded).apply { remove("vpn_engine_mode") })
+        }
+    }
+
     /** Owner-approved setup action, never part of unattended acceptance runs. */
     @Test fun saveApprovedTuningAsSeparateSelectedProfile() = runBlocking {
         assumeTrue("Requires separate owner approval and saveApprovedTuning=true",
@@ -229,10 +277,14 @@ class OptionMatrixDeviceTest {
         val original = prefs.readSettings()
         val selection = context.accountRepository.activeSelection.value
         val selected = context.accountRepository.profiles.value.first { it.id == selection.profileId }
-        val profiles = Transport.entries.associateWith { transport ->
-            context.accountRepository.profiles.value.firstOrNull {
-                it.accountId == selected.accountId && it.address == selected.address && it.transport == transport
-            } ?: error("A matching saved $transport profile is required")
+        val profiles = if (args().getString("sameEdgeComparison") == "true") {
+            LiveVpnDeviceTest().savedSameEdgeProfileUris(context, selected, args())
+        } else {
+            Transport.entries.associateWith { transport ->
+                context.accountRepository.profiles.value.firstOrNull {
+                    it.accountId == selected.accountId && it.address == selected.address && it.transport == transport
+                }?.rawUri ?: error("A matching saved $transport profile is required")
+            }
         }
         val raw = OPTION_KEYS.associateWith { context.secureStore.getString(it, null) }
         val backup = backup(context)
@@ -256,7 +308,7 @@ class OptionMatrixDeviceTest {
             val onlyDpi = args().getString("optionDpi")?.toBooleanStrict()
             val masks = (0..15).filter { (onlyMask == null || it == onlyMask) && (onlyDpi == null || bit(it, 2) == onlyDpi) }
             require(masks.isNotEmpty()) { "No matching option combinations" }
-            for (mode in modes) for ((transport, profile) in profiles) for (mask in 0..15) {
+            for (mode in modes) for ((transport, rawUri) in profiles) for (mask in 0..15) {
                 if (mask !in masks) continue
                 val id = "${mode.storageValue}-${transport.name}-$mask"
                 val row = JSONObject().put("id", id).put("mode", mode.storageValue).put("transport", transport.name)
@@ -277,8 +329,8 @@ class OptionMatrixDeviceTest {
                     scenario.onActivity { activity ->
                         ContextCompat.startForegroundService(activity, Intent(activity, G2RayVpnService::class.java).apply {
                             action = G2RayVpnService.ACTION_START
-                            putExtra(G2RayVpnService.EXTRA_RAW_PROFILE_URI, profile.rawUri)
-                            putExtra(G2RayVpnService.EXTRA_ACCOUNT_ID, profile.accountId)
+                            putExtra(G2RayVpnService.EXTRA_RAW_PROFILE_URI, rawUri)
+                            putExtra(G2RayVpnService.EXTRA_ACCOUNT_ID, selected.accountId)
                             putExtra(G2RayVpnService.EXTRA_VPN_ENGINE_MODE, mode.storageValue)
                         })
                     }
@@ -361,10 +413,9 @@ class OptionMatrixDeviceTest {
         val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
         val file = backup(context)
         if (!file.exists()) { report("option_restore needed=false"); return@runBlocking }
-        val saved = JSONObject(file.readText())
-        check(saved.keys().asSequence().toSet() == OPTION_KEYS.toSet()) { "Invalid option backup" }
+        val saved = parseOptionBackup(JSONObject(file.readText()))
         stop(context)
-        context.secureStore.putStrings(OPTION_KEYS.associateWith { if (saved.isNull(it)) null else saved.getString(it) })
+        context.secureStore.putStrings(saved)
         DiagnosticEvents.setEnabled(VpnEnginePreferences(context.secureStore).isDiagnosticsEnabled())
         check(file.delete())
         report("option_restore restored=true")
@@ -386,8 +437,19 @@ class OptionMatrixDeviceTest {
     private fun backup(context: Context) = File(context.filesDir, "g2ray-option-settings-backup.json")
     private fun report(message: String) = InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("stream", "\n$message\n") })
     companion object {
-        internal val OPTION_KEYS = listOf("vpn_engine_mode", "vpn_fast_dns_enabled", "vpn_ipv4_only_enabled",
+        private val LEGACY_OPTION_KEYS = listOf("vpn_engine_mode", "vpn_fast_dns_enabled", "vpn_ipv4_only_enabled",
             "vpn_dpi_compatibility_enabled", "vpn_auto_route_optimization_enabled", "vpn_seamless_failover_enabled",
             "vpn_bypass_ir", "vpn_bypass_domains", "vpn_excluded_packages", "vpn_diagnostics_enabled")
+        internal val OPTION_KEYS = LEGACY_OPTION_KEYS + listOf("vpn_custom_routing_enabled", "vpn_custom_routing_rules")
+
+        private fun parseOptionBackup(saved: JSONObject): Map<String, String?> {
+            val keys = saved.keys().asSequence().toSet()
+            check(keys == OPTION_KEYS.toSet() || keys == LEGACY_OPTION_KEYS.toSet()) { "Invalid option backup" }
+            // A legacy snapshot has no custom-routing values to restore.
+            return keys.associateWith { key ->
+                val value = saved.get(key)
+                if (value === JSONObject.NULL) null else value as? String ?: error("Invalid option backup value: $key")
+            }
+        }
     }
 }

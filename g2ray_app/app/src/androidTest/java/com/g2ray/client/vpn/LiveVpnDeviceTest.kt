@@ -33,6 +33,7 @@ import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.model.ApiKeyKind
 import com.g2ray.client.model.CodespaceWakeMode
 import com.g2ray.client.model.G2RayProfile
+import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.TunnelTrafficSource
 import com.g2ray.client.model.Transport
@@ -344,17 +345,28 @@ class LiveVpnDeviceTest {
         assertNull("Saved data failed to load", repository.loadError.value)
         val selection = repository.activeSelection.value
         val source = repository.profiles.value.first { it.id == selection.profileId && it.accountId == selection.accountId }
+        savedSameEdgeProfileUris(context, source, args)
+        assertEquals(selection, repository.activeSelection.value)
+        report("event=same_edge_backup_preserved selected_transport=XHTTP saved_backup=WS")
+    }
+
+    internal fun savedSameEdgeProfileUris(
+        context: G2RayApplication, source: StoredG2RayProfile, args: Bundle
+    ): Map<Transport, String> {
+        val repository = context.accountRepository
+        assertNull("Saved data failed to load", repository.loadError.value)
         val parsed = VlessUriParser.parse(source.rawUri).getOrThrow()
         assertExpectedDirectWake(context, requireNotNull(args.getString("expectedCodespace")), source.accountId, parsed)
         val expected = sameEdgeProfile(parsed, args, Transport.WS)
-        assertTrue("The separate WebSocket profile is missing or changed",
-            repository.profiles.value.filter { it.accountId == source.accountId && it.transport == Transport.WS }
-                .any { stored ->
-                    val saved = VlessUriParser.parse(stored.rawUri).getOrNull()
-                    saved?.copy(name = expected.name, rawUri = expected.rawUri) == expected
-                })
-        assertEquals(selection, repository.activeSelection.value)
-        report("event=same_edge_backup_preserved selected_transport=XHTTP saved_backup=WS")
+        val savedWs = repository.profiles.value.firstOrNull { stored ->
+            if (stored.accountId != source.accountId || stored.transport != Transport.WS) return@firstOrNull false
+            val saved = VlessUriParser.parse(stored.rawUri).getOrNull()
+            saved?.copy(name = expected.name, rawUri = expected.rawUri) == expected
+        } ?: error("The separate WebSocket profile is missing or changed")
+        return mapOf(
+            Transport.XHTTP to sameEdgeProfile(parsed, args, Transport.XHTTP).rawUri,
+            Transport.WS to savedWs.rawUri
+        )
     }
 
     @Test

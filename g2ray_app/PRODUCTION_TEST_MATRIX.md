@@ -611,9 +611,20 @@ live acceptance flags and keep the same network and edge. Preserve failed and
 interrupted runs when comparing results. The test verifies a single runtime
 candidate; failover and automatic optimization are restored in cleanup. If
 interrupted, run `restoreSettingsAfterInterruptedOptionRun` with
-`liveOptions=true` before continuing. Only the explicit `save` phase plus
+`liveOptions=true` before continuing. A legacy backup restores only the
+options it recorded; it cannot recover custom routing values that were never
+saved. Only the explicit `save` phase plus
 `saveSameEdgeWebSocket=true` adds a verified backup to the saved profiles;
 it never selects that profile or changes the saved routing rules.
+
+If the saved XHTTP profile uses a hostname and the saved WS profile uses a
+pinned IP, run `allDataPathSwitchEngineAndTransportCombinations` with
+`sameEdgeComparison=true`, `expectedCodespace`, `comparisonEdge`,
+`comparisonWsHost`, and `comparisonWsPath`. This verifies the saved WS
+profile against the selected account, temporarily pins the test's XHTTP
+profile to that IP, and leaves both saved profiles unchanged. Set
+`optionDpi=false` when checking the normal modes without experimental
+DPI compatibility.
 
 ## Phone Exit and Streaming Acceptance
 
