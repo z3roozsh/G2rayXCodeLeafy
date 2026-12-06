@@ -593,6 +593,28 @@ the observation is not a pass. No video resolution, app settings, account
 data, or lock policy is changed. Repeat controlled visual/video acceptance
 separately before claiming smooth high-resolution or long-session playback.
 
+## Same-Edge Transport Comparison
+
+Use an enabled Codespace account with a saved XHTTP profile and a verified
+WebSocket listener at port 8443. With the VPN off, run
+`LiveVpnDeviceTest#selectedProfileResolvesIpv4ForSameEdgeComparison` with
+`sameEdgeComparison=true` and `expectedCodespace` to obtain the pinned IPv4.
+Run `OptionMatrixDeviceTest#compareSameEdgeTransportAndRestorePreferences`
+for each transport with `comparisonEdge`, `comparisonWsHost`, and
+`comparisonWsPath`. Pass `liveVpn=true`, `liveOptions=true`,
+`sameEdgeComparison=true`, `optionFailover=false`, `smallProbesOnly=true`,
+the same `engine`, and `transport=xhttp` or `transport=ws`.
+
+Use `comparisonPhase=browsing` for reused and fresh HTTPS probes plus three
+bounded download/upload pairs. For `video` or `recovery`, pass the respective
+live acceptance flags and keep the same network and edge. Preserve failed and
+interrupted runs when comparing results. The test verifies a single runtime
+candidate; failover and automatic optimization are restored in cleanup. If
+interrupted, run `restoreSettingsAfterInterruptedOptionRun` with
+`liveOptions=true` before continuing. Only the explicit `save` phase plus
+`saveSameEdgeWebSocket=true` adds a verified backup to the saved profiles;
+it never selects that profile or changes the saved routing rules.
+
 ## Phone Exit and Streaming Acceptance
 
 The opt-in `LiveVpnDeviceTest#selectedProfileChangesIpv4EgressAndCapturesUdpDns`

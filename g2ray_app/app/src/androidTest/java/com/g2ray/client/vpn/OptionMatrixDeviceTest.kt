@@ -85,6 +85,19 @@ class OptionMatrixDeviceTest {
         LiveVpnDeviceTest().selectedProfileUploadsThroughTunAndSocksControls()
     }
 
+    @Test fun compareSameEdgeTransportAndRestorePreferences() = withExplicitFailover("sameEdgeComparison") {
+        require(args().getString("optionFailover") == "false") { "The comparison must use only the requested edge" }
+        val tests = LiveVpnDeviceTest()
+        when (args().getString("comparisonPhase")) {
+            "startup" -> tests.selectedProfileStartsWithSmallProbes()
+            "browsing" -> tests.selectedProfileMeasuresSameEdgeBrowsingAndTransfers()
+            "video" -> tests.selectedProfilePlaysBoundedYoutubeSample()
+            "recovery" -> tests.selectedProfileRecoversAfterMobileDataOutage()
+            "save" -> tests.selectedProfileSavesVerifiedSameEdgeWebSocket()
+            else -> error("Select a comparison phase")
+        }
+    }
+
     private fun withExplicitFailover(gate: String, test: () -> Unit) = runBlocking {
         assumeTrue("Requires explicit liveOptions=true", args().getString("liveOptions") == "true")
         assumeTrue("Requires explicit $gate=true", args().getString(gate) == "true")
@@ -111,6 +124,7 @@ class OptionMatrixDeviceTest {
                     assertEquals(original, prefs.readSettings())
                     assertEquals(selection, context.accountRepository.activeSelection.value)
                     check(saved.delete())
+                    if (gate == "sameEdgeComparison") report("comparison_preferences_restored=true selection_unchanged=true")
                 }
             }
         }

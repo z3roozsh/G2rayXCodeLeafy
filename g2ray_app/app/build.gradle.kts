@@ -80,8 +80,8 @@ android {
     applicationId = "com.g2ray.client"
     minSdk = 24
     targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.2.1"
         buildConfigField("String", "PROJECT_SOURCE_REVISION", "\"$buildRevision\"")
         buildConfigField("String", "PROJECT_RELEASE_REPOSITORY", "\"$releaseRepository\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

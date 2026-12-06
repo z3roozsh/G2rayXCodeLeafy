@@ -5,6 +5,9 @@ import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.parser.VlessUriParser
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -18,6 +21,11 @@ import org.robolectric.annotation.Config
 @Config(sdk = [31])
 class RoutingRulesTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    private fun prepareGeoData(filesDir: File, policy: RoutingPolicy, openAsset: (String) -> InputStream): String =
+        RoutingGeoData.prepare(filesDir, policy, { staged, target ->
+            Files.move(staged.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        }, openAsset)
 
     private val input = """
         [
@@ -121,16 +129,40 @@ class RoutingRulesTest {
         val filesDir = temporary.newFolder()
         val packaged = File("src/main/assets")
         val policy = RoutingPolicy(customRules = RoutingRules.parse(input))
-        assertEquals(filesDir.absolutePath, RoutingGeoData.prepare(filesDir, policy) { error("Unused asset") })
+        assertEquals(filesDir.absolutePath, prepareGeoData(filesDir, policy) { error("Unused asset") })
         val active = policy.copy(customRulesEnabled = true)
         assertFalse(RoutingGeoData.isRequired(policy))
         assertTrue(RoutingGeoData.isRequired(active))
-        val target = File(RoutingGeoData.prepare(filesDir, active) { packaged.resolve(it).inputStream() })
+        val target = File(prepareGeoData(filesDir, active) { packaged.resolve(it).inputStream() })
         assertEquals(44_274L, target.resolve("geoip.dat").length())
         assertEquals(37_555L, target.resolve("geosite.dat").length())
-        assertEquals(target.absolutePath, RoutingGeoData.prepare(filesDir, active) { error("Already installed") })
+        assertEquals(target.absolutePath, prepareGeoData(filesDir, active) { error("Already installed") })
         assertThrows(IllegalStateException::class.java) {
-            RoutingGeoData.prepare(temporary.newFolder(), active) { ByteArrayInputStream(ByteArray(44_274)) }
+            prepareGeoData(temporary.newFolder(), active) { ByteArrayInputStream(ByteArray(44_274)) }
         }
+    }
+
+    @Test fun sameLengthCorruptedGeodataIsReplacedFromVerifiedAssets() {
+        val filesDir = temporary.newFolder()
+        val assets = File("src/main/assets")
+        val policy = RoutingPolicy(customRulesEnabled = true, customRules = RoutingRules.parse(input))
+        val installed = File(prepareGeoData(filesDir, policy) { assets.resolve(it).inputStream() })
+        val names = listOf("geoip.dat", "geosite.dat")
+        val originals = names.associateWith { name -> installed.resolve(name).readBytes() }
+
+        for ((name, bytes) in originals) {
+            val damaged = bytes.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }
+            installed.resolve(name).writeBytes(damaged)
+            assertEquals(bytes.size.toLong(), installed.resolve(name).length())
+        }
+
+        val reinstalled = mutableListOf<String>()
+        assertEquals(installed.absolutePath, prepareGeoData(filesDir, policy) { asset ->
+            reinstalled += asset.substringAfterLast('/')
+            assets.resolve(asset).inputStream()
+        })
+        assertEquals(names, reinstalled)
+        for ((name, bytes) in originals) assertArrayEquals(bytes, installed.resolve(name).readBytes())
+        assertEquals(installed.absolutePath, prepareGeoData(filesDir, policy) { error("Verified cache was replaced") })
     }
 }

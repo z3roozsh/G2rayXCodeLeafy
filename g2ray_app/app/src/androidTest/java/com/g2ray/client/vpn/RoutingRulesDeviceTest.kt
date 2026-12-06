@@ -1,10 +1,12 @@
 package com.g2ray.client.vpn
 
+import android.content.ContextWrapper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.g2ray.client.G2RayApplication
 import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.parser.VlessUriParser
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -12,6 +14,7 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -21,6 +24,38 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RoutingRulesDeviceTest {
+    @Test fun androidReplacesSameLengthCorruptGeodata() {
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val prefs = VpnEnginePreferences(app.secureStore)
+        val previous = prefs.getRoutingPolicy()
+        val scratch = File(app.cacheDir, "routing-geodata-${UUID.randomUUID()}")
+        check(scratch.mkdir()) { "Cannot create isolated geodata test directory" }
+        val context = object : ContextWrapper(app) {
+            override fun getFilesDir(): File = scratch
+        }
+        val policy = RoutingPolicy(customRulesEnabled = true, customRules = RoutingRules.parse("""
+            [
+              {"outboundTag":"direct","ip":["geoip:private"]},
+              {"outboundTag":"block","domain":["geosite:category-ads-all"]}
+            ]
+        """.trimIndent()))
+        try {
+            val installed = File(RoutingGeoData.prepare(context, policy))
+            val files = listOf("geoip.dat", "geosite.dat").map(installed::resolve)
+            val originals = files.associateWith(File::readBytes)
+            for ((file, original) in originals) {
+                val damaged = original.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }
+                file.writeBytes(damaged)
+                assertEquals(original.size.toLong(), file.length())
+            }
+            assertEquals(installed.absolutePath, RoutingGeoData.prepare(context, policy))
+            for ((file, original) in originals) assertArrayEquals(original, file.readBytes())
+            assertEquals(previous, prefs.getRoutingPolicy())
+        } finally {
+            check(scratch.deleteRecursively()) { "Cannot remove isolated geodata test directory" }
+        }
+    }
+
     @Test fun packagedGeoRulesDirectAndBlockLoopbackWithoutSavingPreferences(): Unit = runBlocking(Dispatchers.IO) {
         val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
         val prefs = VpnEnginePreferences(app.secureStore)

@@ -57,6 +57,7 @@ import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Proxy
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.PortUnreachableException
@@ -92,6 +93,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -308,6 +310,137 @@ class LiveVpnDeviceTest {
             context, requireNotNull(expectedCodespace), selected.accountId,
             VlessUriParser.parse(selected.rawUri).getOrThrow()
         )
+    }
+
+    @Test
+    fun selectedProfileResolvesIpv4ForSameEdgeComparison() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Same-edge comparison requires explicit consent", args.getString("sameEdgeComparison") == "true")
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repository = context.accountRepository
+        val selection = repository.activeSelection.value
+        val saved = repository.profiles.value.first { it.id == selection.profileId }
+        val source = VlessUriParser.parse(saved.rawUri).getOrThrow()
+        val expected = requireNotNull(args.getString("expectedCodespace"))
+        assertExpectedDirectWake(context, expected, saved.accountId, source)
+        require(source.transport == Transport.XHTTP && source.security == "tls" && !source.allowInsecure)
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val network = requireNotNull(connectivity.activeNetwork)
+        check(connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false) {
+            "Stop the current VPN before resolving the comparison edge"
+        }
+        val edge = withContext(Dispatchers.IO) {
+            network.getAllByName(source.address).filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress
+        } ?: error("The selected endpoint has no IPv4 address to compare")
+        report("event=same_edge_resolved address=$edge port=${source.port}")
+    }
+
+    @Test
+    fun selectedXhttpProfileRetainsSavedSameEdgeWebSocket() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Use an explicitly selected same-edge comparison", args.getString("sameEdgeComparison") == "true")
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repository = context.accountRepository
+        assertNull("Saved data failed to load", repository.loadError.value)
+        val selection = repository.activeSelection.value
+        val source = repository.profiles.value.first { it.id == selection.profileId && it.accountId == selection.accountId }
+        val parsed = VlessUriParser.parse(source.rawUri).getOrThrow()
+        assertExpectedDirectWake(context, requireNotNull(args.getString("expectedCodespace")), source.accountId, parsed)
+        val expected = sameEdgeProfile(parsed, args, Transport.WS)
+        assertTrue("The separate WebSocket profile is missing or changed",
+            repository.profiles.value.filter { it.accountId == source.accountId && it.transport == Transport.WS }
+                .any { stored ->
+                    val saved = VlessUriParser.parse(stored.rawUri).getOrNull()
+                    saved?.copy(name = expected.name, rawUri = expected.rawUri) == expected
+                })
+        assertEquals(selection, repository.activeSelection.value)
+        report("event=same_edge_backup_preserved selected_transport=XHTTP saved_backup=WS")
+    }
+
+    @Test
+    fun selectedProfileMeasuresSameEdgeBrowsingAndTransfers() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Same-edge comparison requires explicit consent", args.getString("sameEdgeComparison") == "true")
+        requireNotNull(args.getString("comparisonEdge"))
+        runLiveTest(acceptanceCheck = { _, client ->
+            withContext(Dispatchers.IO) {
+                repeat(4) { sample ->
+                    val phase = "comparison_reused_${sample + 1}"
+                    assertResponsiveQuorum(probeHttpsQuorum(client, phase), phase)
+                }
+                repeat(4) { sample ->
+                    client.connectionPool.evictAll()
+                    val phase = "comparison_fresh_${sample + 1}"
+                    assertResponsiveQuorum(probeHttpsQuorum(client, phase), phase)
+                }
+            }
+            verifyLoadedTransfers(client, chunks = 3)
+        })
+    }
+
+    @Test
+    fun selectedProfileSavesVerifiedSameEdgeWebSocket() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Saving a separate profile requires owner approval",
+            args.getString("sameEdgeComparison") == "true" && args.getString("saveSameEdgeWebSocket") == "true")
+        require(args.getString("transport").equals("ws", ignoreCase = true))
+        runLiveTest(acceptanceCheck = { context, _ ->
+            val app = context.applicationContext as G2RayApplication
+            val repository = app.accountRepository
+            val selection = repository.activeSelection.value
+            val originals = repository.profiles.value.toList()
+            val keys = repository.apiKeys.value.toList()
+            val settings = VpnEnginePreferences(app.secureStore).readSettings()
+            val source = originals.first { it.id == selection.profileId && it.accountId == selection.accountId }
+            val profile = sameEdgeProfile(VlessUriParser.parse(source.rawUri).getOrThrow(), args, Transport.WS)
+            val added = repository.importProfile(source.accountId, profile.name, profile.rawUri, profile)
+            assertTrue("An existing config was changed", originals.all { it in repository.profiles.value })
+            assertTrue("Account or profile selection changed", repository.activeSelection.value == selection)
+            assertTrue("Credentials changed", repository.apiKeys.value == keys)
+            assertTrue("VPN or routing settings changed", VpnEnginePreferences(app.secureStore).readSettings() == settings)
+            assertTrue("The WebSocket profile was not persisted", added in repository.profiles.value && added.transport == Transport.WS)
+            report("event=same_edge_ws_saved originals_unchanged=true selection_unchanged=true routing_unchanged=true")
+        })
+    }
+
+    private fun sameEdgeProfile(source: G2RayProfile, args: Bundle, transport: Transport): G2RayProfile {
+        val edge = requireNotNull(args.getString("comparisonEdge"))
+        require(':' !in edge && SocketProtector.isNumericAddress(edge)) { "The comparison edge must be a literal IPv4 address" }
+        require(!SocketProtector.isNumericAddress(source.address) || source.address == edge) {
+            "The comparison must use the saved profile's edge"
+        }
+        require(source.transport == Transport.XHTTP && source.security == "tls" && !source.allowInsecure)
+        val sourceUri = Uri.parse(source.rawUri)
+        val authority = "${source.uuid}@$edge:${source.port}"
+        if (transport == Transport.XHTTP) {
+            require(!source.sni.isNullOrBlank() && !source.hostHeader.isNullOrBlank()) {
+                "Refuse to change the saved XHTTP TLS or HTTP host during address pinning"
+            }
+            return VlessUriParser.parse(sourceUri.buildUpon().encodedAuthority(authority).build().toString()).getOrThrow()
+        }
+        val owner = requireNotNull(args.getString("expectedCodespace"))
+        val host = requireNotNull(args.getString("comparisonWsHost"))
+        require(host.matches(Regex("[a-z0-9.-]+")) && host.startsWith("$owner-8443.")) {
+            "The WebSocket host must be the expected Codespace's dedicated port"
+        }
+        val path = requireNotNull(args.getString("comparisonWsPath"))
+        require(path.startsWith("/") && path.none(Char::isWhitespace))
+        val uri = Uri.Builder().scheme("vless").encodedAuthority(authority)
+            .appendQueryParameter("encryption", "none")
+            .appendQueryParameter("type", "ws")
+            .appendQueryParameter("security", "tls")
+            .appendQueryParameter("host", host)
+            .appendQueryParameter("sni", host)
+            .appendQueryParameter("alpn", "http/1.1")
+            .appendQueryParameter("path", path)
+            .apply {
+                source.fingerprint?.let { appendQueryParameter("fp", it) }
+                source.cipherSuites?.let { appendQueryParameter("cs", it) }
+                source.finalMaskJson?.let { appendQueryParameter("fm", it) }
+            }
+            .fragment("Same-edge WebSocket (comparison)")
+            .build()
+        return VlessUriParser.parse(uri.toString()).getOrThrow()
     }
 
     private fun assertExpectedDirectWake(
@@ -834,7 +967,9 @@ class LiveVpnDeviceTest {
             Transport.entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
                 ?: error("Test transport must be xhttp or ws")
         }
-        val savedProfile = if (transport == null || transport == selected!!.transport) selected else {
+        val comparing = args.getString("sameEdgeComparison") == "true"
+        require(!comparing || !uiStart) { "A controlled comparison cannot use the saved-profile UI start" }
+        val savedProfile = if (comparing || transport == null || transport == selected!!.transport) selected else {
             repository.profiles.value.firstOrNull {
                 it.accountId == selected!!.accountId && it.address == selected.address && it.transport == transport
             }
@@ -842,7 +977,11 @@ class LiveVpnDeviceTest {
         assertNotNull("No matching saved transport profile exists on the selected edge", savedProfile)
         val tuning = args.getString("xhttpTuning") ?: "saved"
         require(tuning == "saved" || !uiStart) { "UI startup must use the unchanged saved profile" }
-        val parsedProfile = VlessUriParser.parse(savedProfile!!.rawUri).getOrThrow()
+        val savedSource = VlessUriParser.parse(savedProfile!!.rawUri).getOrThrow()
+        val parsedProfile = if (comparing) {
+            require(tuning == "saved") { "A transport comparison must preserve the saved XHTTP tuning" }
+            sameEdgeProfile(savedSource, args, requireNotNull(transport))
+        } else savedSource
         val expectedCodespace = args.getString("expectedCodespace")
         if (expectedCodespace != null) {
             assertExpectedDirectWake(context, expectedCodespace, savedProfile.accountId, parsedProfile)
@@ -856,11 +995,18 @@ class LiveVpnDeviceTest {
             else -> error("Unknown controlled XHTTP tuning variant")
         }
         fun assertControlledRuntimeIdentity() {
-            if (tuning == "saved") return
+            if (tuning == "saved" && !comparing) return
             val service = requireNotNull(SocketProtector.vpnService)
             val actual = G2RayVpnService::class.java.getDeclaredField("activeProfile")
                 .apply { isAccessible = true }.get(service)
             assertTrue("Controlled comparison changed route or tuning during recovery", actual == profile)
+            if (comparing) {
+                val routes = G2RayVpnService::class.java.getDeclaredMethod("liveRouteProfilesFor", G2RayProfile::class.java)
+                    .apply { isAccessible = true }.invoke(service, profile) as List<*>
+                assertTrue("Multiple or changed edge candidates would invalidate this comparison",
+                    routes == listOf(profile))
+                report("event=same_edge_runtime verified=true transport=${profile.transport} single_candidate=true")
+            }
             val extraHash = profile.xhttpExtraJson?.let {
                 java.security.MessageDigest.getInstance("SHA-256").digest(it.toByteArray())
                     .joinToString("") { byte -> "%02x".format(byte) }
@@ -949,6 +1095,7 @@ class LiveVpnDeviceTest {
                 }
             }
             assertEquals("Tunnel failed to verify: ${connected.message}", TunnelState.Connected, connected.tunnelState)
+            if (comparing) assertControlledRuntimeIdentity()
             if (expectedCodespace != null) {
                 val service = requireNotNull(SocketProtector.vpnService)
                 val actualProfile = G2RayVpnService::class.java.getDeclaredField("activeProfile")
@@ -1010,6 +1157,7 @@ class LiveVpnDeviceTest {
             if (videoOnly) {
                 playBoundedYoutubeSample(context)
                 assertResponsiveQuorum(probeHttpsQuorum(client, "after_video"), "after_video")
+                if (comparing) assertControlledRuntimeIdentity()
                 return@runBlocking
             }
             if (controlPlaneCheck) {
@@ -1311,7 +1459,7 @@ class LiveVpnDeviceTest {
         assertFalse(RequestInterval(100L, 100L).containsComplete(RequestInterval(100L, 100L)))
     }
 
-    private suspend fun verifyLoadedTransfers(client: OkHttpClient) =
+    private suspend fun verifyLoadedTransfers(client: OkHttpClient, chunks: Int = LOADED_TRANSFER_CHUNKS) =
         kotlinx.coroutines.coroutineScope {
             val startedAt = SystemClock.elapsedRealtime()
             val transferStarted = CompletableDeferred<Unit>()
@@ -1319,7 +1467,7 @@ class LiveVpnDeviceTest {
             val responsiveProbes = mutableListOf<RequestInterval>()
             val workload = async(Dispatchers.IO) {
                 transferStarted.complete(Unit)
-                repeat(LOADED_TRANSFER_CHUNKS) { index ->
+                repeat(chunks) { index ->
                     coroutineContext.ensureActive()
                     report("event=loaded_transfer_chunk chunk=${index + 1}")
                     transferSample(client, BOUNDED_DOWNLOAD_BYTES, BOUNDED_UPLOAD_BYTES) { start, end ->
@@ -1349,8 +1497,8 @@ class LiveVpnDeviceTest {
             }
             assertTrue("No complete responsive HTTPS probe occurred inside a bulk request", overlappedProbes > 0)
             report("event=loaded_transfer_acceptance checks=$quorumChecks overlapped_probes=$overlappedProbes " +
-                "chunks=$LOADED_TRANSFER_CHUNKS " +
-                "payload_bytes=${LOADED_TRANSFER_CHUNKS.toLong() * (BOUNDED_DOWNLOAD_BYTES + BOUNDED_UPLOAD_BYTES)} " +
+                "chunks=$chunks " +
+                "payload_bytes=${chunks.toLong() * (BOUNDED_DOWNLOAD_BYTES + BOUNDED_UPLOAD_BYTES)} " +
                 "elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
         }
 

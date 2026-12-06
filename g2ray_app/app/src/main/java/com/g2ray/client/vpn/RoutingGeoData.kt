@@ -1,6 +1,7 @@
 package com.g2ray.client.vpn
 
 import android.content.Context
+import android.system.Os
 import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
@@ -13,7 +14,9 @@ internal object RoutingGeoData {
     private data class Asset(val name: String, val length: Int, val sha256: String)
 
     fun prepare(context: Context, policy: RoutingPolicy): String =
-        prepare(context.filesDir, policy) { context.assets.open(it) }
+        prepare(context.filesDir, policy, { staged, target -> Os.rename(staged.path, target.path) }) {
+            context.assets.open(it)
+        }
 
     fun isRequired(policy: RoutingPolicy): Boolean = requiredAssets(policy).isNotEmpty()
 
@@ -25,28 +28,42 @@ internal object RoutingGeoData {
         }
     }
 
-    internal fun prepare(filesDir: File, policy: RoutingPolicy, openAsset: (String) -> InputStream): String {
+    internal fun prepare(
+        filesDir: File,
+        policy: RoutingPolicy,
+        replaceAtomically: (File, File) -> Unit,
+        openAsset: (String) -> InputStream
+    ): String {
         val needed = requiredAssets(policy)
         if (needed.isEmpty()) return filesDir.absolutePath
 
         val dir = File(filesDir, "$ASSET_DIR-${geoip.sha256.take(8)}-${geosite.sha256.take(8)}")
         check(dir.isDirectory || dir.mkdirs()) { "Cannot prepare the bundled routing data" }
-        for (asset in needed) install(asset, dir, openAsset)
+        for (asset in needed) install(asset, dir, replaceAtomically, openAsset)
         return dir.absolutePath
     }
 
-    private fun install(asset: Asset, dir: File, openAsset: (String) -> InputStream) {
+    private fun install(
+        asset: Asset,
+        dir: File,
+        replaceAtomically: (File, File) -> Unit,
+        openAsset: (String) -> InputStream
+    ) {
         val target = File(dir, asset.name)
-        if (target.isFile && target.length() == asset.length.toLong()) return
+        if (target.isFile && target.length() == asset.length.toLong() &&
+            runCatching { sha256(target.readBytes()) == asset.sha256 }.getOrDefault(false)
+        ) return
         val data = openAsset("$ASSET_DIR/${asset.name}").use { it.readBytes() }
-        val digest = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
-        check(data.size == asset.length && digest == asset.sha256) { "Bundled ${asset.name} failed verification" }
+        check(data.size == asset.length && sha256(data) == asset.sha256) { "Bundled ${asset.name} failed verification" }
         val temp = File.createTempFile(asset.name, ".tmp", dir)
         try {
             temp.writeBytes(data)
-            check(temp.renameTo(target)) { "Could not install ${asset.name}" }
+            replaceAtomically(temp, target)
         } finally {
             temp.delete()
         }
     }
+
+    private fun sha256(data: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
 }
